@@ -771,6 +771,11 @@ func (s *xdsNodeState) fullyAcked() bool {
 
 // requiredACKTypes returns the type URLs whose ACK is required before the
 // given snapshot counts as accepted by Envoy.
+//
+// NOTE: requiring RDS whenever both listeners and route configurations are
+// present assumes listeners references a route configuration. That holds
+// for HTTP(S) listeners, but when adding support for lower-layer listeners
+// (e.g. TCP listener), this needs updating.
 func requiredACKTypes(resources map[resourcev3.Type][]envoyproxytypes.Resource) sets.Set[string] {
 	required := sets.New(resourcev3.ClusterType, resourcev3.ListenerType)
 	if len(resources[resourcev3.ListenerType]) > 0 && len(resources[resourcev3.RouteType]) > 0 {
