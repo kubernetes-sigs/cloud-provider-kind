@@ -786,7 +786,7 @@ func requiredACKTypes(resources map[resourcev3.Type][]envoyproxytypes.Resource) 
 
 // computeResourcesHash returns a SHA-256 content hash of the given xDS
 // resources, used as the snapshot version string.
-func computeResourcesHash(resources map[resourcev3.Type][]envoyproxytypes.Resource) string {
+func computeResourcesHash(resources map[resourcev3.Type][]envoyproxytypes.Resource) (string, error) {
 	h := sha256.New()
 	typeKeys := make([]string, 0, len(resources))
 	for t := range resources {
@@ -797,7 +797,11 @@ func computeResourcesHash(resources map[resourcev3.Type][]envoyproxytypes.Resour
 		rs := resources[t]
 		serialised := make([][]byte, len(rs))
 		for i, r := range rs {
-			serialised[i], _ = proto.MarshalOptions{Deterministic: true}.Marshal(r)
+			b, err := proto.MarshalOptions{Deterministic: true}.Marshal(r)
+			if err != nil {
+				return "", fmt.Errorf("failed to serialise %s resource for hashing: %w", t, err)
+			}
+			serialised[i] = b
 		}
 		sort.Slice(serialised, func(i, j int) bool {
 			return string(serialised[i]) < string(serialised[j])
@@ -807,11 +811,14 @@ func computeResourcesHash(resources map[resourcev3.Type][]envoyproxytypes.Resour
 			h.Write(b)
 		}
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func (c *Controller) applyXDSConfig(ctx context.Context, nodeID, gatewayKey string, resources map[resourcev3.Type][]envoyproxytypes.Resource) (xdsErr error, pending bool) {
-	version := computeResourcesHash(resources)
+	version, err := computeResourcesHash(resources)
+	if err != nil {
+		return err, false
+	}
 
 	c.xdsStateMu.Lock()
 	state, ok := c.xdsState[nodeID]

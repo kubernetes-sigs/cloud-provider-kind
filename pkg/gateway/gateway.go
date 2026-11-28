@@ -763,7 +763,11 @@ func (c *Controller) deleteGatewayResources(ctx context.Context, name, namespace
 		resourcev3.ClusterType:  {},
 		resourcev3.EndpointType: {},
 	}
-	snapshot, err := cachev3.NewSnapshot(computeResourcesHash(emptyResources), emptyResources)
+	version, err := computeResourcesHash(emptyResources)
+	if err != nil {
+		return fmt.Errorf("failed to compute snapshot version for deleted gateway %s: %w", name, err)
+	}
+	snapshot, err := cachev3.NewSnapshot(version, emptyResources)
 	if err != nil {
 		return fmt.Errorf("failed to create empty snapshot for deleted gateway %s: %w", name, err)
 	}

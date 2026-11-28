@@ -51,20 +51,43 @@ func ackAll(c *Controller, nodeID, version string) {
 	c.handleXDSRequest(nodeID, resourcev3.RouteType, version, "")
 }
 
+// mustHash fails the test if the resources cannot be hashed.
+func mustHash(t *testing.T, resources map[resourcev3.Type][]envoyproxytypes.Resource) string {
+	t.Helper()
+	version, err := computeResourcesHash(resources)
+	if err != nil {
+		t.Fatalf("failed to hash resources: %v", err)
+	}
+	return version
+}
+
 func Test_computeResourcesHash(t *testing.T) {
-	a := computeResourcesHash(testResources())
-	b := computeResourcesHash(testResources())
+	a, err := computeResourcesHash(testResources())
+	if err != nil {
+		t.Fatalf("unexpected hash error: %v", err)
+	}
+	b, err := computeResourcesHash(testResources())
+	if err != nil {
+		t.Fatalf("unexpected hash error: %v", err)
+	}
 	if a != b {
 		t.Errorf("hash is not stable for identical resources: %q vs %q", a, b)
 	}
 
 	changed := testResources()
 	changed[resourcev3.ClusterType] = []envoyproxytypes.Resource{&clusterv3.Cluster{Name: "cluster-b"}}
-	if computeResourcesHash(changed) == a {
+	changedHash, err := computeResourcesHash(changed)
+	if err != nil {
+		t.Fatalf("unexpected hash error: %v", err)
+	}
+	if changedHash == a {
 		t.Errorf("hash did not change when resources changed")
 	}
 
-	empty := computeResourcesHash(map[resourcev3.Type][]envoyproxytypes.Resource{})
+	empty, err := computeResourcesHash(map[resourcev3.Type][]envoyproxytypes.Resource{})
+	if err != nil {
+		t.Fatalf("unexpected hash error: %v", err)
+	}
 	if empty == a {
 		t.Errorf("hash of empty resources equals hash of non-empty resources")
 	}
@@ -90,7 +113,7 @@ func Test_applyXDSConfig_waitsForFullACK(t *testing.T) {
 	c := newTestXDSController()
 	ctx := context.Background()
 	resources := testResources()
-	version := computeResourcesHash(resources)
+	version := mustHash(t, resources)
 
 	// The first sync pushes the snapshot and must report pending.
 	err, pending := c.applyXDSConfig(ctx, "node-1", "default/gw", resources)
@@ -126,7 +149,7 @@ func Test_applyXDSConfig_surfacesNACK(t *testing.T) {
 	c := newTestXDSController()
 	ctx := context.Background()
 	resources := testResources()
-	version := computeResourcesHash(resources)
+	version := mustHash(t, resources)
 
 	if err, _ := c.applyXDSConfig(ctx, "node-1", "default/gw", resources); err != nil {
 		t.Fatalf("unexpected apply error: %v", err)
@@ -169,7 +192,7 @@ func Test_applyXDSConfig_staleNACKClearedByFullACK(t *testing.T) {
 	c := newTestXDSController()
 	ctx := context.Background()
 	resources := testResources()
-	version := computeResourcesHash(resources)
+	version := mustHash(t, resources)
 
 	if err, _ := c.applyXDSConfig(ctx, "node-1", "default/gw", resources); err != nil {
 		t.Fatalf("unexpected apply error: %v", err)
@@ -194,7 +217,7 @@ func Test_applyXDSConfig_revertBeforeNACK(t *testing.T) {
 	c := newTestXDSController()
 	ctx := context.Background()
 	good := testResources()
-	goodVersion := computeResourcesHash(good)
+	goodVersion := mustHash(t, good)
 	bad := testResources()
 	bad[resourcev3.RouteType] = []envoyproxytypes.Resource{&routev3.RouteConfiguration{Name: "route-bad"}}
 
@@ -230,10 +253,10 @@ func Test_applyXDSConfig_staleACKOnRevert(t *testing.T) {
 	c := newTestXDSController()
 	ctx := context.Background()
 	good := testResources()
-	goodVersion := computeResourcesHash(good)
+	goodVersion := mustHash(t, good)
 	bad := testResources()
 	bad[resourcev3.RouteType] = []envoyproxytypes.Resource{&routev3.RouteConfiguration{Name: "route-b"}}
-	badVersion := computeResourcesHash(bad)
+	badVersion := mustHash(t, bad)
 
 	if err, _ := c.applyXDSConfig(ctx, "node-1", "default/gw", good); err != nil {
 		t.Fatalf("unexpected apply error: %v", err)
@@ -274,10 +297,10 @@ func Test_applyXDSConfig_revertAfterNACK(t *testing.T) {
 	c := newTestXDSController()
 	ctx := context.Background()
 	good := testResources()
-	goodVersion := computeResourcesHash(good)
+	goodVersion := mustHash(t, good)
 	bad := testResources()
 	bad[resourcev3.RouteType] = []envoyproxytypes.Resource{&routev3.RouteConfiguration{Name: "route-bad"}}
-	badVersion := computeResourcesHash(bad)
+	badVersion := mustHash(t, bad)
 
 	if err, _ := c.applyXDSConfig(ctx, "node-1", "default/gw", good); err != nil {
 		t.Fatalf("unexpected apply error: %v", err)
@@ -320,7 +343,7 @@ func Test_applyXDSConfig_ackBeforeFirstSync(t *testing.T) {
 	c := newTestXDSController()
 	ctx := context.Background()
 	resources := testResources()
-	version := computeResourcesHash(resources)
+	version := mustHash(t, resources)
 
 	c.handleXDSRequest("node-1", resourcev3.ClusterType, version, "")
 	c.handleXDSRequest("node-1", resourcev3.ListenerType, version, "")
@@ -339,7 +362,7 @@ func Test_forgetXDSState(t *testing.T) {
 	c := newTestXDSController()
 	ctx := context.Background()
 	resources := testResources()
-	version := computeResourcesHash(resources)
+	version := mustHash(t, resources)
 
 	if err, _ := c.applyXDSConfig(ctx, "node-1", "default/gw", resources); err != nil {
 		t.Fatalf("unexpected apply error: %v", err)
@@ -357,7 +380,7 @@ func Test_applyXDSConfig_containerRecreate(t *testing.T) {
 	c := newTestXDSController()
 	ctx := context.Background()
 	resources := testResources()
-	version := computeResourcesHash(resources)
+	version := mustHash(t, resources)
 
 	if err, _ := c.applyXDSConfig(ctx, "node-1", "default/gw", resources); err != nil {
 		t.Fatalf("unexpected apply error: %v", err)
