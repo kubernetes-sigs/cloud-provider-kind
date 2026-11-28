@@ -820,6 +820,12 @@ func (c *Controller) applyXDSConfig(ctx context.Context, nodeID, gatewayKey stri
 		state.version = version
 		state.required = requiredACKTypes(resources)
 		state.nackErr = nil
+		for t, v := range state.acked {
+			if v != version {
+				// Envoy reported unexpected snapshot version; revoke ack
+				delete(state.acked, t)
+			}
+		}
 	}
 	c.xdsStateMu.Unlock()
 
@@ -855,22 +861,25 @@ func (c *Controller) handleXDSRequest(nodeID, typeURL, versionInfo, nackMessage 
 	}
 	gatewayKey := state.gatewayKey
 	changed := false
-	if nackMessage != "" {
+	alreadyAcked := state.fullyAcked()
+	state.acked[typeURL] = versionInfo
+	if nackMessage == "" || versionInfo == state.version {
+		if nackMessage != "" {
+			klog.V(2).Infof("xDS node %s rejected a superseded configuration (type %s) and still holds the current version: %s", nodeID, typeURL, nackMessage)
+		}
+		if state.fullyAcked() {
+			state.nackErr = nil
+			if !alreadyAcked {
+				changed = true
+				klog.V(2).Infof("xDS node %s acknowledged configuration version %s", nodeID, versionInfo)
+			}
+		}
+	} else {
 		nackErr := fmt.Errorf("Envoy rejected the configuration (type %s): %s", typeURL, nackMessage) // nolint:staticcheck
 		if state.nackErr == nil || state.nackErr.Error() != nackErr.Error() {
 			state.nackErr = nackErr
 			changed = true
 			klog.Warningf("xDS NACK from node %s: %v", nodeID, nackErr)
-		}
-	} else {
-		wasAcked := state.fullyAcked()
-		state.acked[typeURL] = versionInfo
-		if state.fullyAcked() {
-			state.nackErr = nil
-			if !wasAcked {
-				changed = true
-				klog.V(2).Infof("xDS node %s acknowledged configuration version %s", nodeID, versionInfo)
-			}
 		}
 	}
 	c.xdsStateMu.Unlock()

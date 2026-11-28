@@ -44,6 +44,13 @@ func drainQueue(c *Controller) []string {
 	return keys
 }
 
+// ackAll simulates Envoy acknowledging version for every required type.
+func ackAll(c *Controller, nodeID, version string) {
+	c.handleXDSRequest(nodeID, resourcev3.ClusterType, version, "")
+	c.handleXDSRequest(nodeID, resourcev3.ListenerType, version, "")
+	c.handleXDSRequest(nodeID, resourcev3.RouteType, version, "")
+}
+
 func Test_computeResourcesHash(t *testing.T) {
 	a := computeResourcesHash(testResources())
 	b := computeResourcesHash(testResources())
@@ -178,6 +185,131 @@ func Test_applyXDSConfig_staleNACKClearedByFullACK(t *testing.T) {
 	err, pending := c.applyXDSConfig(ctx, "node-1", "default/gw", resources)
 	if err != nil || pending {
 		t.Fatalf("full ACK should clear a stale NACK, got err=%v pending=%v", err, pending)
+	}
+}
+
+func Test_applyXDSConfig_revertBeforeNACK(t *testing.T) {
+	// Good config A is fully ACKed. Bad config B is pushed and the user reverts
+	// to A before Envoy has replied. Envoy then NACKs B; ensure config fully processed
+	c := newTestXDSController()
+	ctx := context.Background()
+	good := testResources()
+	goodVersion := computeResourcesHash(good)
+	bad := testResources()
+	bad[resourcev3.RouteType] = []envoyproxytypes.Resource{&routev3.RouteConfiguration{Name: "route-bad"}}
+
+	if err, _ := c.applyXDSConfig(ctx, "node-1", "default/gw", good); err != nil {
+		t.Fatalf("unexpected apply error: %v", err)
+	}
+	ackAll(c, "node-1", goodVersion)
+	drainQueue(c)
+	if err, pending := c.applyXDSConfig(ctx, "node-1", "default/gw", good); err != nil || pending {
+		t.Fatalf("precondition: A should be programmed, got err=%v pending=%v", err, pending)
+	}
+
+	if err, _ := c.applyXDSConfig(ctx, "node-1", "default/gw", bad); err != nil {
+		t.Fatalf("unexpected apply error: %v", err)
+	}
+	if err, _ := c.applyXDSConfig(ctx, "node-1", "default/gw", good); err != nil {
+		t.Fatalf("unexpected apply error: %v", err)
+	}
+
+	c.handleXDSRequest("node-1", resourcev3.ClusterType, goodVersion, "")
+	c.handleXDSRequest("node-1", resourcev3.ListenerType, goodVersion, "")
+	c.handleXDSRequest("node-1", resourcev3.RouteType, goodVersion, "bad regex in B")
+	drainQueue(c)
+
+	err, pending := c.applyXDSConfig(ctx, "node-1", "default/gw", good)
+	if err != nil || pending {
+		t.Fatalf("NACK for a superseded config must not stick to the current one, got err=%v pending=%v", err, pending)
+	}
+}
+
+func Test_applyXDSConfig_staleACKOnRevert(t *testing.T) {
+	// User revers config while some Envoy types are still in-flight.
+	c := newTestXDSController()
+	ctx := context.Background()
+	good := testResources()
+	goodVersion := computeResourcesHash(good)
+	bad := testResources()
+	bad[resourcev3.RouteType] = []envoyproxytypes.Resource{&routev3.RouteConfiguration{Name: "route-b"}}
+	badVersion := computeResourcesHash(bad)
+
+	if err, _ := c.applyXDSConfig(ctx, "node-1", "default/gw", good); err != nil {
+		t.Fatalf("unexpected apply error: %v", err)
+	}
+	ackAll(c, "node-1", goodVersion)
+	drainQueue(c)
+
+	if err, _ := c.applyXDSConfig(ctx, "node-1", "default/gw", bad); err != nil {
+		t.Fatalf("unexpected apply error: %v", err)
+	}
+	c.handleXDSRequest("node-1", resourcev3.ClusterType, badVersion, "")
+	c.handleXDSRequest("node-1", resourcev3.ListenerType, badVersion, "")
+
+	if err, _ := c.applyXDSConfig(ctx, "node-1", "default/gw", good); err != nil {
+		t.Fatalf("unexpected apply error: %v", err)
+	}
+	c.handleXDSRequest("node-1", resourcev3.ClusterType, goodVersion, "")
+	c.handleXDSRequest("node-1", resourcev3.ListenerType, goodVersion, "")
+	drainQueue(c)
+
+	err, pending := c.applyXDSConfig(ctx, "node-1", "default/gw", good)
+	if err != nil || !pending {
+		t.Fatalf("RDS has not ACKed the current version yet, got err=%v pending=%v", err, pending)
+	}
+
+	c.handleXDSRequest("node-1", resourcev3.RouteType, goodVersion, "bad B")
+	if keys := drainQueue(c); len(keys) != 1 || keys[0] != "default/gw" {
+		t.Errorf("completing the ACK set should requeue the gateway once, got %v", keys)
+	}
+	err, pending = c.applyXDSConfig(ctx, "node-1", "default/gw", good)
+	if err != nil || pending {
+		t.Fatalf("all types confirm the current version, got err=%v pending=%v", err, pending)
+	}
+}
+
+func Test_applyXDSConfig_revertAfterNACK(t *testing.T) {
+	// Ensure recovery when user reverts back to good config.
+	c := newTestXDSController()
+	ctx := context.Background()
+	good := testResources()
+	goodVersion := computeResourcesHash(good)
+	bad := testResources()
+	bad[resourcev3.RouteType] = []envoyproxytypes.Resource{&routev3.RouteConfiguration{Name: "route-bad"}}
+	badVersion := computeResourcesHash(bad)
+
+	if err, _ := c.applyXDSConfig(ctx, "node-1", "default/gw", good); err != nil {
+		t.Fatalf("unexpected apply error: %v", err)
+	}
+	ackAll(c, "node-1", goodVersion)
+	drainQueue(c)
+
+	if err, _ := c.applyXDSConfig(ctx, "node-1", "default/gw", bad); err != nil {
+		t.Fatalf("unexpected apply error: %v", err)
+	}
+	c.handleXDSRequest("node-1", resourcev3.ClusterType, badVersion, "")
+	c.handleXDSRequest("node-1", resourcev3.ListenerType, badVersion, "")
+	c.handleXDSRequest("node-1", resourcev3.RouteType, goodVersion, "bad regex in B")
+	drainQueue(c)
+
+	err, pending := c.applyXDSConfig(ctx, "node-1", "default/gw", bad)
+	if err == nil || pending {
+		t.Fatalf("B is NACKed and must surface the error, got err=%v pending=%v", err, pending)
+	}
+
+	// Revert to A: CDS and LDS re-ACK (their watches are at B's version), but
+	// no RDS traffic follows.
+	if err, _ := c.applyXDSConfig(ctx, "node-1", "default/gw", good); err != nil {
+		t.Fatalf("unexpected apply error: %v", err)
+	}
+	c.handleXDSRequest("node-1", resourcev3.ClusterType, goodVersion, "")
+	c.handleXDSRequest("node-1", resourcev3.ListenerType, goodVersion, "")
+	drainQueue(c)
+
+	err, pending = c.applyXDSConfig(ctx, "node-1", "default/gw", good)
+	if err != nil || pending {
+		t.Fatalf("revert to the NACK's last accepted version should be programmed, got err=%v pending=%v", err, pending)
 	}
 }
 
