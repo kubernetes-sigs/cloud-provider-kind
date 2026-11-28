@@ -352,3 +352,37 @@ func Test_forgetXDSState(t *testing.T) {
 		t.Errorf("requests after forgetXDSState should not requeue, got %v", keys)
 	}
 }
+
+func Test_applyXDSConfig_containerRecreate(t *testing.T) {
+	c := newTestXDSController()
+	ctx := context.Background()
+	resources := testResources()
+	version := computeResourcesHash(resources)
+
+	if err, _ := c.applyXDSConfig(ctx, "node-1", "default/gw", resources); err != nil {
+		t.Fatalf("unexpected apply error: %v", err)
+	}
+	ackAll(c, "node-1", version)
+	drainQueue(c)
+	if err, pending := c.applyXDSConfig(ctx, "node-1", "default/gw", resources); err != nil || pending {
+		t.Fatalf("precondition: config should be programmed, got err=%v pending=%v", err, pending)
+	}
+
+	// The container is recreated (ensureGatewayContainer runs before
+	// applyXDSConfig in the same sync).
+	c.forgetXDSState("node-1")
+	err, pending := c.applyXDSConfig(ctx, "node-1", "default/gw", resources)
+	if err != nil || !pending {
+		t.Fatalf("after a container recreate the config must be pending again, got err=%v pending=%v", err, pending)
+	}
+
+	// The new Envoy connects with nothing, receives the snapshot and ACKs it.
+	ackAll(c, "node-1", version)
+	if keys := drainQueue(c); len(keys) != 1 || keys[0] != "default/gw" {
+		t.Errorf("the new Envoy's full ACK should requeue the gateway once, got %v", keys)
+	}
+	err, pending = c.applyXDSConfig(ctx, "node-1", "default/gw", resources)
+	if err != nil || pending {
+		t.Fatalf("config should be programmed once the new Envoy ACKs, got err=%v pending=%v", err, pending)
+	}
+}
