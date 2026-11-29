@@ -336,6 +336,92 @@ EOF
     kubectl delete gateway test-gw-rapid --ignore-not-found
 }
 
+@test "Gateway deleted before Envoy ACKs is re-added with a different config" {
+    kubectl delete gateway test-gw-readd --ignore-not-found
+    kubectl delete httproute test-route-readd --ignore-not-found
+
+    kubectl apply -f - <<'EOF'
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: test-gw-readd
+spec:
+  gatewayClassName: cloud-provider-kind
+  listeners:
+  - name: http
+    port: 80
+    protocol: HTTP
+    allowedRoutes:
+      namespaces:
+        from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: test-route-readd
+spec:
+  parentRefs:
+  - name: test-gw-readd
+  rules:
+  - matches:
+    - path:
+        type: RegularExpression
+        value: "[invalid"
+    backendRefs:
+    - name: some-svc
+      port: 80
+EOF
+
+    # Envoy NACKed the config: no full ACK has happened and none ever will.
+    wait_for_gateway_condition test-gw-readd Programmed False 60
+
+    kubectl delete httproute test-route-readd
+    kubectl delete gateway test-gw-readd
+
+    kubectl apply -f - <<'EOF'
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: test-gw-readd
+spec:
+  gatewayClassName: cloud-provider-kind
+  listeners:
+  - name: http
+    port: 80
+    protocol: HTTP
+    allowedRoutes:
+      namespaces:
+        from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: test-route-readd
+spec:
+  parentRefs:
+  - name: test-gw-readd
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: "/different"
+    backendRefs:
+    - name: some-svc
+      port: 80
+EOF
+
+    # Neither the NACK recorded for the old Gateway nor its (never completed)
+    # ACK tracking may leak into the new one.
+    wait_for_gateway_condition test-gw-readd Programmed True 120
+
+    run kubectl get gateway test-gw-readd \
+        -o 'jsonpath={.status.conditions[?(@.type=="Accepted")].status}'
+    [ "$output" = "True" ]
+
+    kubectl delete httproute test-route-readd --ignore-not-found
+    kubectl delete gateway test-gw-readd --ignore-not-found
+}
+
 @test "Gateway routes HTTP traffic to pod" {
     wait_no_pods app=MyApp
     # Apply the Gateway and HTTPRoute manifests
