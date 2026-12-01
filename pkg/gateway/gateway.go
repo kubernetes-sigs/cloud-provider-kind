@@ -754,9 +754,6 @@ func (c *Controller) deleteGatewayResources(ctx context.Context, name, namespace
 	klog.Infof("Deleting resources for Gateway: %s/%s", namespace, name)
 	containerName := gatewayName(c.clusterName, namespace, name)
 
-	// Stop tracking Envoy's responses for this gateway.
-	c.forgetXDSState(containerName)
-
 	emptyResources := map[resourcev3.Type][]envoyproxytypes.Resource{
 		resourcev3.ListenerType: {},
 		resourcev3.RouteType:    {},
@@ -778,6 +775,9 @@ func (c *Controller) deleteGatewayResources(ctx context.Context, name, namespace
 	if err := c.deleteGatewayContainer(containerName); err != nil {
 		return fmt.Errorf("failed to delete container for gateway %s: %v", name, err)
 	}
+
+	// Stop tracking Envoy's responses for this gateway.
+	c.forgetXDSState(containerName)
 
 	klog.Infof("Successfully cleared resources for deleted Gateway: %s", name)
 	return nil
