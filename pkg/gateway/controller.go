@@ -762,6 +762,34 @@ func (s *xdsNodeState) recordAck(typeUrl string, versionInfo string) bool {
 	return s.fullyAcked()
 }
 
+// newVersion transitions the state to a new version about to be pushed and
+// prunes and returns ACK entries associated with the previous version.
+func (s *xdsNodeState) newVersion(version string, required sets.Set[string]) map[string]string {
+	s.version = version
+	s.required = required
+	s.nackErr = nil
+	pruned := make(map[string]string)
+	for t, v := range s.acked {
+		if v != s.version {
+			pruned[t] = v
+			delete(s.acked, t)
+		}
+	}
+	return pruned
+}
+
+// reinstateAcks restores pruned ACK entries after a failed push
+// so its earlier reports count again; without them a revert to a
+// version Envoy kept would never get a response from the cache and the
+// gateway would stay pending. Entries recorded since the prune are kept.
+func (s *xdsNodeState) reinstateAcks(prunedAcks map[string]string) {
+	for t, v := range prunedAcks {
+		if _, ok := s.acked[t]; !ok {
+			s.acked[t] = v
+		}
+	}
+}
+
 // Update error state, returning true if the error state changed.
 func (s *xdsNodeState) updateNackError(err error) bool {
 	prevError := s.nackErr
@@ -842,16 +870,9 @@ func (c *Controller) applyXDSConfig(ctx context.Context, nodeID, gatewayKey stri
 	}
 	state.gatewayKey = gatewayKey
 	push := state.version != version
+	var prunedAcks map[string]string
 	if push {
-		state.version = version
-		state.required = requiredACKTypes(resources)
-		state.nackErr = nil
-		for t, v := range state.acked {
-			if v != version {
-				// Envoy reported unexpected snapshot version; revoke ack
-				delete(state.acked, t)
-			}
-		}
+		prunedAcks = state.newVersion(version, requiredACKTypes(resources))
 	}
 	c.xdsStateMu.Unlock()
 
@@ -859,6 +880,7 @@ func (c *Controller) applyXDSConfig(ctx context.Context, nodeID, gatewayKey stri
 		if err := c.UpdateXDSServer(ctx, nodeID, version, resources); err != nil {
 			c.xdsStateMu.Lock()
 			state.version = "" // force a re-push on the next sync
+			state.reinstateAcks(prunedAcks)
 			c.xdsStateMu.Unlock()
 			return err, false
 		}

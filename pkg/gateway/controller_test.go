@@ -336,6 +336,35 @@ func Test_applyXDSConfig_revertAfterNACK(t *testing.T) {
 	}
 }
 
+func Test_applyXDSConfig_retainsAcksWhenPushFails(t *testing.T) {
+	// A failed push must not erase the record of what Envoy holds: on a revert
+	// to the version Envoy kept, the cache sees matching versions and never
+	// responds, so the retained ACKs are the only path to Programmed.
+	c := newTestXDSController()
+	ctx := context.Background()
+	good := testResources()
+	goodVersion := mustHash(t, good)
+	bad := testResources()
+	bad["type.googleapis.com/not.a.real.Type"] = []envoyproxytypes.Resource{&clusterv3.Cluster{Name: "bogus"}}
+
+	if err, _ := c.applyXDSConfig(ctx, "node-1", "default/gw", good); err != nil {
+		t.Fatalf("unexpected apply error: %v", err)
+	}
+	ackAll(c, "node-1", goodVersion)
+	drainQueue(c)
+
+	if err, _ := c.applyXDSConfig(ctx, "node-1", "default/gw", bad); err == nil {
+		t.Fatal("expected the snapshot push to fail for an unknown resource type")
+	}
+
+	// Revert to the config Envoy still holds; no xDS requests follow because
+	// the cache does not respond when request and snapshot versions match.
+	err, pending := c.applyXDSConfig(ctx, "node-1", "default/gw", good)
+	if err != nil || pending {
+		t.Fatalf("revert to the version Envoy holds should be programmed, got err=%v pending=%v", err, pending)
+	}
+}
+
 func Test_applyXDSConfig_ackBeforeFirstSync(t *testing.T) {
 	// After a controller restart Envoy reconnects already holding the current
 	// configuration and reports its version before any gateway sync has
