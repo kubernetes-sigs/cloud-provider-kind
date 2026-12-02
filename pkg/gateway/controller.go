@@ -20,9 +20,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -748,11 +750,15 @@ type xdsNodeState struct {
 	version    string
 	required   sets.Set[string]
 	acked      map[string]string
-	nackErr    error
+	// nackErrs is keyed by type URL: several types can reject the same
+	// version, and the sotw cache resends a NACKed snapshot indefinitely, so
+	// a single slot would report a change on every alternation and requeue
+	// the gateway once per NACK round-trip.
+	nackErrs map[string]error
 }
 
 func newXDSNodeState() *xdsNodeState {
-	return &xdsNodeState{acked: make(map[string]string)}
+	return &xdsNodeState{acked: make(map[string]string), nackErrs: make(map[string]error)}
 }
 
 // Record an xDS message, returning true if the version is fully acked, clearing
@@ -767,7 +773,7 @@ func (s *xdsNodeState) recordAck(typeUrl string, versionInfo string) bool {
 func (s *xdsNodeState) newVersion(version string, required sets.Set[string]) map[string]string {
 	s.version = version
 	s.required = required
-	s.nackErr = nil
+	clear(s.nackErrs)
 	pruned := make(map[string]string)
 	for t, v := range s.acked {
 		if v != s.version {
@@ -790,11 +796,39 @@ func (s *xdsNodeState) reinstateAcks(prunedAcks map[string]string) {
 	}
 }
 
-// Update error state, returning true if the error state changed.
-func (s *xdsNodeState) updateNackError(err error) bool {
-	prevError := s.nackErr
-	s.nackErr = err
-	return prevError == nil || prevError.Error() != err.Error()
+// Update the error state for one type URL, returning true if its error changed.
+func (s *xdsNodeState) updateNackError(typeURL string, err error) bool {
+	prevError, ok := s.nackErrs[typeURL]
+	s.nackErrs[typeURL] = err
+	return !ok || prevError.Error() != err.Error()
+}
+
+// clearNackError drops the error state for one type URL, returning true if
+// there was one.
+func (s *xdsNodeState) clearNackError(typeURL string) bool {
+	if _, ok := s.nackErrs[typeURL]; !ok {
+		return false
+	}
+	delete(s.nackErrs, typeURL)
+	return true
+}
+
+// nackError aggregates the per-type NACK errors into a single error, ordered
+// by type URL so the message is stable however the NACKs arrive.
+func (s *xdsNodeState) nackError() error {
+	if len(s.nackErrs) == 0 {
+		return nil
+	}
+	typeURLs := make([]string, 0, len(s.nackErrs))
+	for t := range s.nackErrs {
+		typeURLs = append(typeURLs, t)
+	}
+	sort.Strings(typeURLs)
+	messages := make([]string, 0, len(typeURLs))
+	for _, t := range typeURLs {
+		messages = append(messages, s.nackErrs[t].Error())
+	}
+	return errors.New(strings.Join(messages, "; "))
 }
 
 // fullyAcked reports whether Envoy has acknowledged the pushed version for
@@ -888,8 +922,8 @@ func (c *Controller) applyXDSConfig(ctx context.Context, nodeID, gatewayKey stri
 
 	c.xdsStateMu.Lock()
 	defer c.xdsStateMu.Unlock()
-	if state.nackErr != nil {
-		return state.nackErr, false
+	if err := state.nackError(); err != nil {
+		return err, false
 	}
 	return nil, !state.fullyAcked()
 }
@@ -914,14 +948,18 @@ func (c *Controller) handleXDSRequest(nodeID, typeURL, versionInfo, nackMessage 
 		if nackMessage != "" {
 			klog.V(2).Infof("xDS node %s rejected a superseded configuration (type %s) and still holds the current version: %s", nodeID, typeURL, nackMessage)
 		}
-		changed = complete
-		if changed {
-			state.nackErr = nil
+		if versionInfo == state.version {
+			// Envoy confirms expected version; any error on type is obsolete
+			changed = state.clearNackError(typeURL)
+		}
+		if complete {
+			changed = true
+			clear(state.nackErrs)
 			klog.V(2).Infof("xDS node %s acknowledged configuration version %s", nodeID, versionInfo)
 		}
 	} else {
 		nackErr := fmt.Errorf("Envoy rejected the configuration (type %s): %s", typeURL, nackMessage) // nolint:staticcheck
-		changed = state.updateNackError(nackErr)
+		changed = state.updateNackError(typeURL, nackErr)
 		if changed {
 			klog.Warningf("xDS NACK from node %s: %v", nodeID, nackErr)
 		}

@@ -438,3 +438,59 @@ func Test_applyXDSConfig_containerRecreate(t *testing.T) {
 		t.Fatalf("config should be programmed once the new Envoy ACKs, got err=%v pending=%v", err, pending)
 	}
 }
+
+func Test_applyXDSConfig_multiTypeNACK(t *testing.T) {
+	// go-control-plane's sotw cache responds immediately to a NACK (its
+	// version_info names the last accepted version, which differs from the
+	// snapshot version), so Envoy re-NACKs indefinitely. When several types
+	// reject with different messages, a single error slot would change on every
+	// alternation and requeue the gateway once per NACK round-trip, writing a
+	// different status message each sync. Per-type errors keep the storm
+	// idempotent.
+	c := newTestXDSController()
+	ctx := context.Background()
+	resources := testResources()
+	version := mustHash(t, resources)
+
+	if err, _ := c.applyXDSConfig(ctx, "node-1", "default/gw", resources); err != nil {
+		t.Fatalf("unexpected apply error: %v", err)
+	}
+	c.handleXDSRequest("node-1", resourcev3.ClusterType, version, "")
+
+	c.handleXDSRequest("node-1", resourcev3.ListenerType, "", "bad listener")
+	if keys := drainQueue(c); len(keys) != 1 || keys[0] != "default/gw" {
+		t.Errorf("first NACK should requeue the gateway once, got %v", keys)
+	}
+	c.handleXDSRequest("node-1", resourcev3.RouteType, "", "bad route")
+	if keys := drainQueue(c); len(keys) != 1 || keys[0] != "default/gw" {
+		t.Errorf("a second type's NACK should requeue the gateway once, got %v", keys)
+	}
+
+	// The NACK storm repeats both complaints; nothing changed, so no requeues.
+	for i := 0; i < 3; i++ {
+		c.handleXDSRequest("node-1", resourcev3.ListenerType, "", "bad listener")
+		c.handleXDSRequest("node-1", resourcev3.RouteType, "", "bad route")
+	}
+	if keys := drainQueue(c); len(keys) != 0 {
+		t.Errorf("repeated alternating NACKs must not requeue the gateway, got %v", keys)
+	}
+
+	err, pending := c.applyXDSConfig(ctx, "node-1", "default/gw", resources)
+	if err == nil || !strings.Contains(err.Error(), "bad listener") || !strings.Contains(err.Error(), "bad route") {
+		t.Fatalf("the error should report both rejecting types, got err=%v", err)
+	}
+	if pending {
+		t.Errorf("NACKed apply should not be pending")
+	}
+
+	// LDS recovers and ACKs the current version: its complaint is dropped and
+	// the gateway requeued so the status narrows to the remaining error.
+	c.handleXDSRequest("node-1", resourcev3.ListenerType, version, "")
+	if keys := drainQueue(c); len(keys) != 1 || keys[0] != "default/gw" {
+		t.Errorf("a recovering type should requeue the gateway once, got %v", keys)
+	}
+	err, _ = c.applyXDSConfig(ctx, "node-1", "default/gw", resources)
+	if err == nil || strings.Contains(err.Error(), "bad listener") || !strings.Contains(err.Error(), "bad route") {
+		t.Fatalf("the error should only report the still-rejecting type, got err=%v", err)
+	}
+}
