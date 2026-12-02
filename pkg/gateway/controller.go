@@ -18,14 +18,19 @@ package gateway
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"sort"
-	"sync/atomic"
+	"strings"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/keepalive"
+	"google.golang.org/protobuf/proto"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	clusterv3service "github.com/envoyproxy/go-control-plane/envoy/service/cluster/v3"
@@ -44,6 +49,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	corev1informers "k8s.io/client-go/informers/core/v1"
 	"k8s.io/client-go/kubernetes"
@@ -121,7 +127,8 @@ type Controller struct {
 	xdsserver       serverv3.Server
 	xdsLocalAddress string
 	xdsLocalPort    int
-	xdsVersion      atomic.Uint64
+	xdsStateMu      sync.Mutex
+	xdsState        map[string]*xdsNodeState
 
 	tunnelManager *tunnels.TunnelManager
 }
@@ -163,6 +170,7 @@ func New(
 		grpcrouteListerSynced:      grpcrouteInformer.Informer().HasSynced,
 		referenceGrantLister:       referenceGrantInformer.Lister(),
 		referenceGrantListerSynced: referenceGrantInformer.Informer().HasSynced,
+		xdsState:                   make(map[string]*xdsNodeState),
 	}
 	_, err := gatewayClassInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
@@ -403,7 +411,7 @@ func (c *Controller) Run(ctx context.Context) error {
 
 	logger.Info("Starting Envoy proxy controller")
 	c.xdscache = cachev3.NewSnapshotCache(false, cachev3.IDHash{}, nil)
-	c.xdsserver = serverv3.NewServer(ctx, c.xdscache, &xdsCallbacks{})
+	c.xdsserver = serverv3.NewServer(ctx, c.xdscache, &xdsCallbacks{ctrl: c})
 
 	var grpcOptions []grpc.ServerOption
 	grpcOptions = append(grpcOptions,
@@ -720,10 +728,8 @@ func GetControlPlaneAddress() (string, error) {
 	return "", fmt.Errorf("no suitable global unicast IPv4 address found on any active non-loopback interface")
 }
 
-func (c *Controller) UpdateXDSServer(ctx context.Context, nodeid string, resources map[resourcev3.Type][]envoyproxytypes.Resource) error {
-	c.xdsVersion.Add(1)
-
-	snapshot, err := cachev3.NewSnapshot(fmt.Sprintf("%d", c.xdsVersion.Load()), resources)
+func (c *Controller) UpdateXDSServer(ctx context.Context, nodeid, version string, resources map[resourcev3.Type][]envoyproxytypes.Resource) error {
+	snapshot, err := cachev3.NewSnapshot(version, resources)
 	if err != nil {
 		return fmt.Errorf("failed to create new snapshot cache: %v", err)
 
@@ -737,9 +743,246 @@ func (c *Controller) UpdateXDSServer(ctx context.Context, nodeid string, resourc
 	return nil
 }
 
+// xdsNodeState tracks the xDS conversation with a single Envoy instance (one
+// per Gateway). Guarded by Controller.xdsStateMu.
+type xdsNodeState struct {
+	gatewayKey string
+	version    string
+	required   sets.Set[string]
+	acked      map[string]string
+	// nackErrs is keyed by type URL: several types can reject the same
+	// version, and the sotw cache resends a NACKed snapshot indefinitely, so
+	// a single slot would report a change on every alternation and requeue
+	// the gateway once per NACK round-trip.
+	nackErrs map[string]error
+}
+
+func newXDSNodeState() *xdsNodeState {
+	return &xdsNodeState{acked: make(map[string]string), nackErrs: make(map[string]error)}
+}
+
+// Record an xDS message, returning true if the version is fully acked, clearing
+// the error state.
+func (s *xdsNodeState) recordAck(typeUrl string, versionInfo string) bool {
+	s.acked[typeUrl] = versionInfo
+	return s.fullyAcked()
+}
+
+// newVersion transitions the state to a new version about to be pushed and
+// prunes and returns ACK entries associated with the previous version.
+func (s *xdsNodeState) newVersion(version string, required sets.Set[string]) map[string]string {
+	s.version = version
+	s.required = required
+	clear(s.nackErrs)
+	pruned := make(map[string]string)
+	for t, v := range s.acked {
+		if v != s.version {
+			pruned[t] = v
+			delete(s.acked, t)
+		}
+	}
+	return pruned
+}
+
+// reinstateAcks restores pruned ACK entries after a failed push
+// so its earlier reports count again; without them a revert to a
+// version Envoy kept would never get a response from the cache and the
+// gateway would stay pending. Entries recorded since the prune are kept.
+func (s *xdsNodeState) reinstateAcks(prunedAcks map[string]string) {
+	for t, v := range prunedAcks {
+		if _, ok := s.acked[t]; !ok {
+			s.acked[t] = v
+		}
+	}
+}
+
+// Update the error state for one type URL, returning true if its error changed.
+func (s *xdsNodeState) updateNackError(typeURL string, err error) bool {
+	prevError, ok := s.nackErrs[typeURL]
+	s.nackErrs[typeURL] = err
+	return !ok || prevError.Error() != err.Error()
+}
+
+// clearNackError drops the error state for one type URL, returning true if
+// there was one.
+func (s *xdsNodeState) clearNackError(typeURL string) bool {
+	if _, ok := s.nackErrs[typeURL]; !ok {
+		return false
+	}
+	delete(s.nackErrs, typeURL)
+	return true
+}
+
+// nackError aggregates the per-type NACK errors into a single error, ordered
+// by type URL so the message is stable however the NACKs arrive.
+func (s *xdsNodeState) nackError() error {
+	if len(s.nackErrs) == 0 {
+		return nil
+	}
+	typeURLs := make([]string, 0, len(s.nackErrs))
+	for t := range s.nackErrs {
+		typeURLs = append(typeURLs, t)
+	}
+	sort.Strings(typeURLs)
+	messages := make([]string, 0, len(typeURLs))
+	for _, t := range typeURLs {
+		messages = append(messages, s.nackErrs[t].Error())
+	}
+	return errors.New(strings.Join(messages, "; "))
+}
+
+// fullyAcked reports whether Envoy has acknowledged the pushed version for
+// every required type URL.
+func (s *xdsNodeState) fullyAcked() bool {
+	if s.version == "" {
+		return false
+	}
+	for t := range s.required {
+		if s.acked[t] != s.version {
+			return false
+		}
+	}
+	return true
+}
+
+// requiredACKTypes returns the type URLs whose ACK is required before the
+// given snapshot counts as accepted by Envoy.
+//
+// NOTE: requiring RDS whenever both listeners and route configurations are
+// present assumes listeners references a route configuration. That holds
+// for HTTP(S) listeners, but when adding support for lower-layer listeners
+// (e.g. TCP listener), this needs updating.
+func requiredACKTypes(resources map[resourcev3.Type][]envoyproxytypes.Resource) sets.Set[string] {
+	required := sets.New(resourcev3.ClusterType, resourcev3.ListenerType)
+	if len(resources[resourcev3.ListenerType]) > 0 && len(resources[resourcev3.RouteType]) > 0 {
+		required.Insert(resourcev3.RouteType)
+	}
+	return required
+}
+
+// computeResourcesHash returns a SHA-256 content hash of the given xDS
+// resources, used as the snapshot version string.
+func computeResourcesHash(resources map[resourcev3.Type][]envoyproxytypes.Resource) (string, error) {
+	h := sha256.New()
+	typeKeys := make([]string, 0, len(resources))
+	for t := range resources {
+		typeKeys = append(typeKeys, t)
+	}
+	sort.Strings(typeKeys)
+	for _, t := range typeKeys {
+		rs := resources[t]
+		serialised := make([][]byte, len(rs))
+		for i, r := range rs {
+			b, err := proto.MarshalOptions{Deterministic: true}.Marshal(r)
+			if err != nil {
+				return "", fmt.Errorf("failed to serialise %s resource for hashing: %w", t, err)
+			}
+			serialised[i] = b
+		}
+		sort.Slice(serialised, func(i, j int) bool {
+			return string(serialised[i]) < string(serialised[j])
+		})
+		h.Write([]byte(t))
+		for _, b := range serialised {
+			h.Write(b)
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func (c *Controller) applyXDSConfig(ctx context.Context, nodeID, gatewayKey string, resources map[resourcev3.Type][]envoyproxytypes.Resource) (xdsErr error, pending bool) {
+	version, err := computeResourcesHash(resources)
+	if err != nil {
+		return err, false
+	}
+
+	c.xdsStateMu.Lock()
+	state, ok := c.xdsState[nodeID]
+	if !ok {
+		state = newXDSNodeState()
+		c.xdsState[nodeID] = state
+	}
+	state.gatewayKey = gatewayKey
+	push := state.version != version
+	var prunedAcks map[string]string
+	if push {
+		prunedAcks = state.newVersion(version, requiredACKTypes(resources))
+	}
+	c.xdsStateMu.Unlock()
+
+	if push {
+		if err := c.UpdateXDSServer(ctx, nodeID, version, resources); err != nil {
+			c.xdsStateMu.Lock()
+			state.version = "" // force a re-push on the next sync
+			state.reinstateAcks(prunedAcks)
+			c.xdsStateMu.Unlock()
+			return err, false
+		}
+	}
+
+	c.xdsStateMu.Lock()
+	defer c.xdsStateMu.Unlock()
+	if err := state.nackError(); err != nil {
+		return err, false
+	}
+	return nil, !state.fullyAcked()
+}
+
+func (c *Controller) handleXDSRequest(nodeID, typeURL, versionInfo, nackMessage string) {
+	if nodeID == "" {
+		return
+	}
+
+	c.xdsStateMu.Lock()
+	state, ok := c.xdsState[nodeID]
+	if !ok {
+		// Envoy connected before this gateway was synced. Record what Envoy reports
+		// so the first sync can tell whether its config is already acknowledged.
+		state = newXDSNodeState()
+		c.xdsState[nodeID] = state
+	}
+	gatewayKey := state.gatewayKey
+	changed := false
+	complete := state.recordAck(typeURL, versionInfo)
+	if nackMessage == "" || versionInfo == state.version {
+		if nackMessage != "" {
+			klog.V(2).Infof("xDS node %s rejected a superseded configuration (type %s) and still holds the current version: %s", nodeID, typeURL, nackMessage)
+		}
+		if versionInfo == state.version {
+			// Envoy confirms expected version; any error on type is obsolete
+			changed = state.clearNackError(typeURL)
+		}
+		if complete {
+			changed = true
+			clear(state.nackErrs)
+			klog.V(2).Infof("xDS node %s acknowledged configuration version %s", nodeID, versionInfo)
+		}
+	} else {
+		nackErr := fmt.Errorf("Envoy rejected the configuration (type %s): %s", typeURL, nackMessage) // nolint:staticcheck
+		changed = state.updateNackError(typeURL, nackErr)
+		if changed {
+			klog.Warningf("xDS NACK from node %s: %v", nodeID, nackErr)
+		}
+	}
+	c.xdsStateMu.Unlock()
+
+	if changed && gatewayKey != "" {
+		c.gatewayqueue.Add(gatewayKey)
+	}
+}
+
+// forgetXDSState drops the ACK/NACK tracking state for a deleted gateway.
+func (c *Controller) forgetXDSState(nodeID string) {
+	c.xdsStateMu.Lock()
+	defer c.xdsStateMu.Unlock()
+	delete(c.xdsState, nodeID)
+}
+
 var _ serverv3.Callbacks = &xdsCallbacks{}
 
-type xdsCallbacks struct{}
+type xdsCallbacks struct {
+	ctrl *Controller
+}
 
 func (cb *xdsCallbacks) OnStreamOpen(ctx context.Context, id int64, typ string) error {
 	klog.V(2).Infof("xDS stream %d opened for type %s", id, typ)
@@ -754,6 +997,14 @@ func (cb *xdsCallbacks) OnStreamClosed(id int64, node *corev3.Node) {
 }
 func (cb *xdsCallbacks) OnStreamRequest(id int64, req *discoveryv3.DiscoveryRequest) error {
 	klog.V(5).Infof("xDS stream %d received request for type %s from node %s", id, req.TypeUrl, req.Node.GetId())
+	nackMessage := ""
+	if req.ErrorDetail != nil {
+		nackMessage = req.ErrorDetail.GetMessage()
+		if nackMessage == "" {
+			nackMessage = "unknown error"
+		}
+	}
+	cb.ctrl.handleXDSRequest(req.Node.GetId(), req.TypeUrl, req.VersionInfo, nackMessage)
 	return nil
 }
 func (cb *xdsCallbacks) OnStreamResponse(ctx context.Context, id int64, req *discoveryv3.DiscoveryRequest, resp *discoveryv3.DiscoveryResponse) {
