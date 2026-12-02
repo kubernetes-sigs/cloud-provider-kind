@@ -7,6 +7,7 @@ import (
 	"net"
 	"reflect"
 	"slices"
+	"sort"
 	"time"
 
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
@@ -372,6 +373,10 @@ func (c *Controller) buildEnvoyResourcesForGateway(gateway *gatewayv1.Gateway) (
 			sortRoutes(vh.Routes)
 			allVirtualHosts = append(allVirtualHosts, vh)
 		}
+		// stable sort order to allow calculating hashes
+		sort.Slice(allVirtualHosts, func(i, j int) bool {
+			return allVirtualHosts[i].Name < allVirtualHosts[j].Name
+		})
 
 		// now aggregate all the listeners on the same port
 		routeConfig := &routev3.RouteConfiguration{

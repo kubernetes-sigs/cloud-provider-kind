@@ -529,8 +529,10 @@ func sortRoutes(routes []*routev3.Route) {
 			return queryCountI > queryCountJ // More query params is higher precedence
 		}
 
-		// If all else is equal, maintain original order (stable sort)
-		return false
+		// Equal precedence: the routes arrive in informer cache order, which
+		// varies between syncs, and the snapshot version is a content hash, so
+		// break the tie on the route name to keep the configuration byte-stable.
+		return routes[i].GetName() < routes[j].GetName()
 	})
 }
 
