@@ -229,6 +229,8 @@ func (c *Controller) ensureGatewayContainer(ctx context.Context, gw *gatewayv1.G
 	}
 
 	klog.V(2).Infof("creating container %s for gateway  %s/%s on cluster %s", containerName, namespace, name, c.clusterName)
+	// A new container starts an empty Envoy; ACKs recorded from the old one no longer apply.
+	c.forgetXDSState(containerName)
 	err = createGateway(c.clusterName, c.clusterNameserver, c.xdsLocalAddress, c.xdsLocalPort, gw, c.forwardsPortsToHost(), ipv4, ipv6)
 	if err != nil && (ipv4 != "" || ipv6 != "") {
 		klog.Infof("failed to recreate container %s with addresses %q %q, retrying without them: %v", containerName, ipv4, ipv6, err)
