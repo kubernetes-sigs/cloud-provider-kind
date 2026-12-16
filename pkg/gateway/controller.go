@@ -210,7 +210,19 @@ func New(
 			}
 		},
 		DeleteFunc: func(obj interface{}) {
-			gw := obj.(*gatewayv1.Gateway)
+			gw, ok := obj.(*gatewayv1.Gateway)
+			if !ok {
+				tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
+				if !ok {
+					runtime.HandleError(fmt.Errorf("couldn't get object from tombstone %#v", obj))
+					return
+				}
+				gw, ok = tombstone.Obj.(*gatewayv1.Gateway)
+				if !ok {
+					runtime.HandleError(fmt.Errorf("tombstone contained object that is not a Gateway: %#v", obj))
+					return
+				}
+			}
 			if !c.isOurGateway(gw) {
 				return
 			}
