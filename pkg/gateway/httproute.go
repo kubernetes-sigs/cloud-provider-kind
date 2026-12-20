@@ -486,7 +486,7 @@ func createPartiallyInvalidCondition(message string, generation int64) metav1.Co
 
 // sortRoutes is the definitive sorter for Envoy routes based on Gateway API precedence.
 func sortRoutes(routes []*routev3.Route) {
-	sort.Slice(routes, func(i, j int) bool {
+	sort.SliceStable(routes, func(i, j int) bool {
 		matchI := routes[i].GetMatch()
 		matchJ := routes[j].GetMatch()
 
@@ -529,10 +529,11 @@ func sortRoutes(routes []*routev3.Route) {
 			return queryCountI > queryCountJ // More query params is higher precedence
 		}
 
-		// Equal precedence: the routes arrive in informer cache order, which
-		// varies between syncs, and the snapshot version is a content hash, so
-		// break the tie on the route name to keep the configuration byte-stable.
-		return routes[i].GetName() < routes[j].GetName()
+		// Equal precedence: keep the earlier route. Routes arrive ordered by
+		// rule and match index within an HTTPRoute and by Gateway API conflict
+		// resolution across HTTPRoutes (getHTTPRoutesForGateway), and the
+		// stable sort preserves that order.
+		return false
 	})
 }
 

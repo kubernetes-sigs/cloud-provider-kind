@@ -562,6 +562,21 @@ func (c *Controller) getHTTPRoutesForGateway(gw *gatewayv1.Gateway) []*gatewayv1
 			}
 		}
 	}
+	// Order the routes by Gateway API conflict resolution (oldest
+	// creationTimestamp first, then namespace/name): sortRoutes resolves
+	// equal-precedence matches by this order, and a deterministic order also
+	// keeps the built resources byte-stable for the snapshot's content hash,
+	// where the lister returns the routes in random map order.
+	sort.Slice(matchingRoutes, func(i, j int) bool {
+		ti, tj := matchingRoutes[i].CreationTimestamp, matchingRoutes[j].CreationTimestamp
+		if !ti.Equal(&tj) {
+			return ti.Before(&tj)
+		}
+		if matchingRoutes[i].Namespace != matchingRoutes[j].Namespace {
+			return matchingRoutes[i].Namespace < matchingRoutes[j].Namespace
+		}
+		return matchingRoutes[i].Name < matchingRoutes[j].Name
+	})
 	return matchingRoutes
 }
 
