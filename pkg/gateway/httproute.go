@@ -1,10 +1,12 @@
 package gateway
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
+	"time"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
@@ -47,10 +49,57 @@ func newEnvoyRoute(httpRoute *gatewayv1.HTTPRoute, ruleIndex, matchIndex int, ma
 	}, ""
 }
 
+// routeRank is a route's position in the Gateway API conflict-resolution
+// order, the tie-break between routes whose Envoy matches have equal
+// precedence: the oldest HTTPRoute wins, then the alphabetically first
+// namespace/name; within one HTTPRoute, the order of rules and matches in
+// its spec.
+type routeRank struct {
+	created    time.Time
+	namespace  string
+	name       string
+	ruleIndex  int
+	matchIndex int
+}
+
+func (r routeRank) compare(o routeRank) int {
+	if c := r.created.Compare(o.created); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(r.namespace, o.namespace); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(r.name, o.name); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(r.ruleIndex, o.ruleIndex); c != 0 {
+		return c
+	}
+	return cmp.Compare(r.matchIndex, o.matchIndex)
+}
+
+// rankedRoute pairs an Envoy route with its rank so that orderRoutes can
+// resolve equal-precedence matches explicitly instead of depending on the
+// order routes were collected in.
+type rankedRoute struct {
+	route *routev3.Route
+	rank  routeRank
+}
+
+func rankOf(httpRoute *gatewayv1.HTTPRoute, ruleIndex, matchIndex int) routeRank {
+	return routeRank{
+		created:    httpRoute.CreationTimestamp.Time,
+		namespace:  httpRoute.Namespace,
+		name:       httpRoute.Name,
+		ruleIndex:  ruleIndex,
+		matchIndex: matchIndex,
+	}
+}
+
 // routeTranslationResult is everything a translated HTTPRoute contributes to the
 // Envoy configuration, together with the conditions to report on its status.
 type routeTranslationResult struct {
-	routes      []*routev3.Route
+	routes      []rankedRoute
 	backendRefs []gatewayv1.BackendRef
 	// externalAuth is keyed by the Envoy HTTP filter name that the routes
 	// reference in their typed_per_filter_config. Callers must install every
@@ -118,7 +167,7 @@ func translateHTTPRouteToEnvoyRoutes(
 					continue
 				}
 				envoyRoute.Action = directResponse(500)
-				result.routes = append(result.routes, envoyRoute)
+				result.routes = append(result.routes, rankedRoute{route: envoyRoute, rank: rankOf(httpRoute, ruleIndex, matchIndex)})
 			}
 			continue
 		}
@@ -238,7 +287,7 @@ func translateHTTPRouteToEnvoyRoutes(
 					}
 				}
 			}
-			result.routes = append(result.routes, envoyRoute)
+			result.routes = append(result.routes, rankedRoute{route: envoyRoute, rank: rankOf(httpRoute, ruleIndex, matchIndex)})
 		}
 	}
 
@@ -484,57 +533,57 @@ func createPartiallyInvalidCondition(message string, generation int64) metav1.Co
 	}
 }
 
-// sortRoutes is the definitive sorter for Envoy routes based on Gateway API precedence.
-func sortRoutes(routes []*routev3.Route) {
-	sort.SliceStable(routes, func(i, j int) bool {
-		matchI := routes[i].GetMatch()
-		matchJ := routes[j].GetMatch()
-
-		// De-prioritize the catch-all route, ensuring it's always last.
-		isCatchAllI := isCatchAll(matchI)
-		isCatchAllJ := isCatchAll(matchJ)
-
-		if isCatchAllI != isCatchAllJ {
-			// If I is the catch-all, it should come after J (return false).
-			// If J is the catch-all, it should come after I (return true).
-			return isCatchAllJ
+// orderRoutes returns the Envoy routes of one virtual host in Gateway API
+// precedence order. It is the single owner of route ordering: match
+// precedence first, ties broken by the routes' ranks. The order is total, so
+// the result does not depend on the order the routes were collected in.
+func orderRoutes(routes []rankedRoute) []*routev3.Route {
+	slices.SortFunc(routes, func(a, b rankedRoute) int {
+		if c := compareMatchPrecedence(a.route.GetMatch(), b.route.GetMatch()); c != 0 {
+			return c
 		}
-
-		// Precedence Rule 1: Exact Path Match vs. Other Path Matches
-		isExactPathI := matchI.GetPath() != ""
-		isExactPathJ := matchJ.GetPath() != ""
-		if isExactPathI != isExactPathJ {
-			return isExactPathI // Exact path is higher precedence
-		}
-
-		// Precedence Rule 2: Longest Prefix Match
-		prefixI := getPathMatchValue(matchI)
-		prefixJ := getPathMatchValue(matchJ)
-
-		if len(prefixI) != len(prefixJ) {
-			return len(prefixI) > len(prefixJ) // Longer prefix is higher precedence
-		}
-
-		// Precedence Rule 3: Number of Header Matches
-		headerCountI := len(matchI.GetHeaders())
-		headerCountJ := len(matchJ.GetHeaders())
-		if headerCountI != headerCountJ {
-			return headerCountI > headerCountJ // More headers is higher precedence
-		}
-
-		// Precedence Rule 4: Number of Query Param Matches
-		queryCountI := len(matchI.GetQueryParameters())
-		queryCountJ := len(matchJ.GetQueryParameters())
-		if queryCountI != queryCountJ {
-			return queryCountI > queryCountJ // More query params is higher precedence
-		}
-
-		// Equal precedence: keep the earlier route. Routes arrive ordered by
-		// rule and match index within an HTTPRoute and by Gateway API conflict
-		// resolution across HTTPRoutes (getHTTPRoutesForGateway), and the
-		// stable sort preserves that order.
-		return false
+		return a.rank.compare(b.rank)
 	})
+	ordered := make([]*routev3.Route, 0, len(routes))
+	for _, rr := range routes {
+		ordered = append(ordered, rr.route)
+	}
+	return ordered
+}
+
+// compareMatchPrecedence orders Envoy route matches by Gateway API match
+// precedence. Envoy picks the first matching route, so higher precedence
+// means sorting earlier.
+func compareMatchPrecedence(matchA, matchB *routev3.RouteMatch) int {
+	// The catch-all match has the lowest precedence of all: always last.
+	if c := compareBool(isCatchAll(matchA), isCatchAll(matchB)); c != 0 {
+		return c
+	}
+	// Precedence rule 1: an exact path match beats any other path match.
+	if c := compareBool(matchB.GetPath() != "", matchA.GetPath() != ""); c != 0 {
+		return c
+	}
+	// Precedence rule 2: the longer path wins.
+	if c := cmp.Compare(len(getPathMatchValue(matchB)), len(getPathMatchValue(matchA))); c != 0 {
+		return c
+	}
+	// Precedence rule 3: more header matches win.
+	if c := cmp.Compare(len(matchB.GetHeaders()), len(matchA.GetHeaders())); c != 0 {
+		return c
+	}
+	// Precedence rule 4: more query parameter matches win.
+	return cmp.Compare(len(matchB.GetQueryParameters()), len(matchA.GetQueryParameters()))
+}
+
+func compareBool(a, b bool) int {
+	switch {
+	case a == b:
+		return 0
+	case b:
+		return -1
+	default:
+		return 1
+	}
 }
 
 // getPathMatchValue is a helper to extract the path string for comparison.

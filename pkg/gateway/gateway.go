@@ -206,7 +206,10 @@ func (c *Controller) buildEnvoyResourcesForGateway(gateway *gatewayv1.Gateway) (
 	// Process Listeners by Port
 	for port, listeners := range listenersByPort {
 		// Prepare to collect ALL virtual hosts for this port into a single list.
+		// Routes are collected with their ranks per domain and ordered by
+		// orderRoutes once every listener's routes are in.
 		virtualHostsForPort := make(map[string]*routev3.VirtualHost)
+		rankedRoutesByDomain := make(map[string][]rankedRoute)
 		routeName := fmt.Sprintf("route-%d", port)
 		// All listeners on a port share one route configuration, so an HTTP
 		// filter needed by any of their routes has to be installed on every
@@ -330,12 +333,12 @@ func (c *Controller) buildEnvoyResourcesForGateway(gateway *gatewayv1.Gateway) (
 								}
 								virtualHostsForPort[domain] = vh
 							}
-							vh.Routes = append(vh.Routes, translation.routes...)
+							rankedRoutesByDomain[domain] = append(rankedRoutesByDomain[domain], translation.routes...)
 							klog.V(4).Infof("created VirtualHost %s for listener %s with domain %s", vh.Name, listener.
 								Name, domain)
 							if klog.V(4).Enabled() {
-								for _, route := range translation.routes {
-									klog.Infof("adding route %s to VirtualHost %s", route.Name, vh.Name)
+								for _, rr := range translation.routes {
+									klog.Infof("adding route %s to VirtualHost %s", rr.route.Name, vh.Name)
 								}
 							}
 						}
@@ -369,8 +372,8 @@ func (c *Controller) buildEnvoyResourcesForGateway(gateway *gatewayv1.Gateway) (
 		}
 
 		allVirtualHosts := make([]*routev3.VirtualHost, 0, len(virtualHostsForPort))
-		for _, vh := range virtualHostsForPort {
-			sortRoutes(vh.Routes)
+		for domain, vh := range virtualHostsForPort {
+			vh.Routes = orderRoutes(rankedRoutesByDomain[domain])
 			allVirtualHosts = append(allVirtualHosts, vh)
 		}
 		// stable sort order to allow calculating hashes
@@ -562,21 +565,9 @@ func (c *Controller) getHTTPRoutesForGateway(gw *gatewayv1.Gateway) []*gatewayv1
 			}
 		}
 	}
-	// Order the routes by Gateway API conflict resolution (oldest
-	// creationTimestamp first, then namespace/name): sortRoutes resolves
-	// equal-precedence matches by this order, and a deterministic order also
-	// keeps the built resources byte-stable for the snapshot's content hash,
-	// where the lister returns the routes in random map order.
-	sort.Slice(matchingRoutes, func(i, j int) bool {
-		ti, tj := matchingRoutes[i].CreationTimestamp, matchingRoutes[j].CreationTimestamp
-		if !ti.Equal(&tj) {
-			return ti.Before(&tj)
-		}
-		if matchingRoutes[i].Namespace != matchingRoutes[j].Namespace {
-			return matchingRoutes[i].Namespace < matchingRoutes[j].Namespace
-		}
-		return matchingRoutes[i].Name < matchingRoutes[j].Name
-	})
+	// The lister returns the routes in random map order; no order is imposed
+	// here because orderRoutes owns route ordering, ranking every Envoy route
+	// by its origin (routeRank).
 	return matchingRoutes
 }
 
