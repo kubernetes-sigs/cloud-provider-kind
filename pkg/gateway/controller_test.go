@@ -4,15 +4,19 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
+	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
+	discoveryv3 "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
 	envoyproxytypes "github.com/envoyproxy/go-control-plane/pkg/cache/types"
 	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
 	resourcev3 "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
+	statuspb "google.golang.org/genproto/googleapis/rpc/status"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/informers"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
@@ -133,23 +137,69 @@ func drainQueue(c *Controller) []string {
 	return keys
 }
 
-// testStreamID stands in for the gRPC stream ID the callbacks report.
-const testStreamID int64 = 1
-
-// ackAll simulates Envoy acknowledging version for every required type. ACKs
-// are correlated by version alone, so no response needs to be simulated.
-func ackAll(c *Controller, nodeID, version string) {
-	c.handleXDSRequest(testStreamID, nodeID, resourcev3.ClusterType, version, "", "")
-	c.handleXDSRequest(testStreamID, nodeID, resourcev3.ListenerType, version, "", "")
-	c.handleXDSRequest(testStreamID, nodeID, resourcev3.RouteType, version, "", "")
+// envoyStream plays Envoy's half of an xDS stream against the controller's
+// server callbacks: configuration pushes arrive as OnStreamResponse (the sotw
+// server invokes it after assigning the nonce, before the response reaches
+// gRPC) and Envoy's answers as OnStreamRequest, so tests exercise the same
+// contract surface as a live stream, wiring included.
+type envoyStream struct {
+	cb     *xdsCallbacks
+	id     int64
+	nodeID string
 }
 
-// nack simulates the server sending sentVersion to Envoy under the given
-// nonce (as OnStreamResponse records it) and Envoy rejecting that response
-// while still holding heldVersion.
-func nack(c *Controller, nodeID, typeURL, sentVersion, heldVersion, nonce, message string) {
-	c.recordXDSResponse(testStreamID, typeURL, sentVersion, nonce)
-	c.handleXDSRequest(testStreamID, nodeID, typeURL, heldVersion, nonce, message)
+var nextStreamID atomic.Int64
+
+func openEnvoyStream(c *Controller, nodeID string) *envoyStream {
+	return &envoyStream{cb: &xdsCallbacks{ctrl: c}, id: nextStreamID.Add(1), nodeID: nodeID}
+}
+
+// request sends a DiscoveryRequest: an initial request or an ACK when
+// errMessage is empty, a NACK otherwise. versionInfo names the last version
+// Envoy accepted for the type and nonce the response being answered.
+func (s *envoyStream) request(typeURL, versionInfo, nonce, errMessage string) {
+	req := &discoveryv3.DiscoveryRequest{
+		Node:          &corev3.Node{Id: s.nodeID},
+		TypeUrl:       typeURL,
+		VersionInfo:   versionInfo,
+		ResponseNonce: nonce,
+	}
+	if errMessage != "" {
+		req.ErrorDetail = &statuspb.Status{Message: errMessage}
+	}
+	_ = s.cb.OnStreamRequest(context.Background(), s.id, req)
+}
+
+// respond records a configuration push for the type under the given nonce.
+func (s *envoyStream) respond(typeURL, version, nonce string) {
+	s.cb.OnStreamResponse(context.Background(), s.id,
+		&discoveryv3.DiscoveryRequest{Node: &corev3.Node{Id: s.nodeID}, TypeUrl: typeURL},
+		&discoveryv3.DiscoveryResponse{TypeUrl: typeURL, VersionInfo: version, Nonce: nonce})
+}
+
+// ack acknowledges versionInfo for the type. ACKs are correlated by version
+// alone, so no response needs to be recorded first.
+func (s *envoyStream) ack(typeURL, versionInfo string) {
+	s.request(typeURL, versionInfo, "", "")
+}
+
+// ackAll acknowledges version for every type testResources requires.
+func (s *envoyStream) ackAll(version string) {
+	s.ack(resourcev3.ClusterType, version)
+	s.ack(resourcev3.ListenerType, version)
+	s.ack(resourcev3.RouteType, version)
+}
+
+// nack simulates the server sending sentVersion under the given nonce and
+// Envoy rejecting that response while still holding heldVersion.
+func (s *envoyStream) nack(typeURL, sentVersion, heldVersion, nonce, message string) {
+	s.respond(typeURL, sentVersion, nonce)
+	s.request(typeURL, heldVersion, nonce, message)
+}
+
+// close reports the stream closed, as the server does when Envoy disconnects.
+func (s *envoyStream) close() {
+	s.cb.OnStreamClosed(context.Background(), s.id, &corev3.Node{Id: s.nodeID})
 }
 
 // mustHash fails the test if the resources cannot be hashed.
@@ -212,6 +262,7 @@ func Test_requiredACKTypes(t *testing.T) {
 
 func Test_applyXDSConfig_waitsForFullACK(t *testing.T) {
 	c := newTestXDSController(t)
+	envoy := openEnvoyStream(c, "node-1")
 	ctx := context.Background()
 	resources := testResources()
 	version := mustHash(t, resources)
@@ -225,8 +276,8 @@ func Test_applyXDSConfig_waitsForFullACK(t *testing.T) {
 	// A partial ACK (only CDS and LDS) is still pending; the bad-regex NACK
 	// arrives on RDS after the other types have ACKed, so a partial ACK must
 	// not flip the gateway to Programmed=True.
-	c.handleXDSRequest(testStreamID, "node-1", resourcev3.ClusterType, version, "", "")
-	c.handleXDSRequest(testStreamID, "node-1", resourcev3.ListenerType, version, "", "")
+	envoy.ack(resourcev3.ClusterType, version)
+	envoy.ack(resourcev3.ListenerType, version)
 	if keys := drainQueue(c); len(keys) != 0 {
 		t.Errorf("partial ACK should not requeue the gateway, got %v", keys)
 	}
@@ -236,7 +287,7 @@ func Test_applyXDSConfig_waitsForFullACK(t *testing.T) {
 	}
 
 	// The final ACK completes the set and requeues the gateway.
-	c.handleXDSRequest(testStreamID, "node-1", resourcev3.RouteType, version, "", "")
+	envoy.ack(resourcev3.RouteType, version)
 	if keys := drainQueue(c); len(keys) != 1 || keys[0] != "default/gw" {
 		t.Errorf("full ACK should requeue the gateway once, got %v", keys)
 	}
@@ -248,6 +299,7 @@ func Test_applyXDSConfig_waitsForFullACK(t *testing.T) {
 
 func Test_applyXDSConfig_surfacesNACK(t *testing.T) {
 	c := newTestXDSController(t)
+	envoy := openEnvoyStream(c, "node-1")
 	ctx := context.Background()
 	resources := testResources()
 	version := mustHash(t, resources)
@@ -256,9 +308,9 @@ func Test_applyXDSConfig_surfacesNACK(t *testing.T) {
 		t.Fatalf("unexpected apply error: %v", err)
 	}
 
-	c.handleXDSRequest(testStreamID, "node-1", resourcev3.ClusterType, version, "", "")
-	c.handleXDSRequest(testStreamID, "node-1", resourcev3.ListenerType, version, "", "")
-	nack(c, "node-1", resourcev3.RouteType, version, "", "rds-1", "bad regex")
+	envoy.ack(resourcev3.ClusterType, version)
+	envoy.ack(resourcev3.ListenerType, version)
+	envoy.nack(resourcev3.RouteType, version, "", "rds-1", "bad regex")
 	if keys := drainQueue(c); len(keys) != 1 || keys[0] != "default/gw" {
 		t.Errorf("NACK should requeue the gateway once, got %v", keys)
 	}
@@ -274,7 +326,7 @@ func Test_applyXDSConfig_surfacesNACK(t *testing.T) {
 	// The cache resends the NACKed snapshot (under a fresh nonce) and Envoy
 	// NACKs again; identical NACKs must not requeue again or the controller
 	// would hot-loop.
-	nack(c, "node-1", resourcev3.RouteType, version, "", "rds-2", "bad regex")
+	envoy.nack(resourcev3.RouteType, version, "", "rds-2", "bad regex")
 	if keys := drainQueue(c); len(keys) != 0 {
 		t.Errorf("repeated identical NACK should not requeue the gateway, got %v", keys)
 	}
@@ -291,6 +343,7 @@ func Test_applyXDSConfig_surfacesNACK(t *testing.T) {
 
 func Test_applyXDSConfig_staleNACKNotAttributed(t *testing.T) {
 	c := newTestXDSController(t)
+	envoy := openEnvoyStream(c, "node-1")
 	ctx := context.Background()
 	resources := testResources()
 	version := mustHash(t, resources)
@@ -303,7 +356,7 @@ func Test_applyXDSConfig_staleNACKNotAttributed(t *testing.T) {
 	// response from before the push, so it must not be attributed to the
 	// current version, not even transiently: if no further traffic follows for
 	// its type (it may have left the required set) the error would never clear.
-	c.handleXDSRequest(testStreamID, "node-1", resourcev3.RouteType, "", "stale-nonce", "stale error for the old config")
+	envoy.request(resourcev3.RouteType, "", "stale-nonce", "stale error for the old config")
 	if keys := drainQueue(c); len(keys) != 0 {
 		t.Errorf("a stale NACK should not requeue the gateway, got %v", keys)
 	}
@@ -312,7 +365,7 @@ func Test_applyXDSConfig_staleNACKNotAttributed(t *testing.T) {
 		t.Fatalf("a stale NACK should leave the gateway pending without error, got err=%v pending=%v", err, pending)
 	}
 
-	ackAll(c, "node-1", version)
+	envoy.ackAll(version)
 	pending, err = c.applyXDSConfig(ctx, "node-1", "default/gw", resources)
 	if err != nil || pending {
 		t.Fatalf("full ACK should be programmed, got err=%v pending=%v", err, pending)
@@ -323,6 +376,7 @@ func Test_applyXDSConfig_revertBeforeNACK(t *testing.T) {
 	// Good config A is fully ACKed. Bad config B is pushed and the user reverts
 	// to A before Envoy has replied. Envoy then NACKs B; ensure config fully processed
 	c := newTestXDSController(t)
+	envoy := openEnvoyStream(c, "node-1")
 	ctx := context.Background()
 	good := testResources()
 	goodVersion := mustHash(t, good)
@@ -332,7 +386,7 @@ func Test_applyXDSConfig_revertBeforeNACK(t *testing.T) {
 	if _, err := c.applyXDSConfig(ctx, "node-1", "default/gw", good); err != nil {
 		t.Fatalf("unexpected apply error: %v", err)
 	}
-	ackAll(c, "node-1", goodVersion)
+	envoy.ackAll(goodVersion)
 	drainQueue(c)
 	if pending, err := c.applyXDSConfig(ctx, "node-1", "default/gw", good); err != nil || pending {
 		t.Fatalf("precondition: A should be programmed, got err=%v pending=%v", err, pending)
@@ -346,9 +400,9 @@ func Test_applyXDSConfig_revertBeforeNACK(t *testing.T) {
 	}
 
 	badVersion := mustHash(t, bad)
-	c.handleXDSRequest(testStreamID, "node-1", resourcev3.ClusterType, goodVersion, "", "")
-	c.handleXDSRequest(testStreamID, "node-1", resourcev3.ListenerType, goodVersion, "", "")
-	nack(c, "node-1", resourcev3.RouteType, badVersion, goodVersion, "rds-b", "bad regex in B")
+	envoy.ack(resourcev3.ClusterType, goodVersion)
+	envoy.ack(resourcev3.ListenerType, goodVersion)
+	envoy.nack(resourcev3.RouteType, badVersion, goodVersion, "rds-b", "bad regex in B")
 	drainQueue(c)
 
 	pending, err := c.applyXDSConfig(ctx, "node-1", "default/gw", good)
@@ -360,6 +414,7 @@ func Test_applyXDSConfig_revertBeforeNACK(t *testing.T) {
 func Test_applyXDSConfig_staleACKOnRevert(t *testing.T) {
 	// User reverts config while some Envoy types are still in-flight.
 	c := newTestXDSController(t)
+	envoy := openEnvoyStream(c, "node-1")
 	ctx := context.Background()
 	good := testResources()
 	goodVersion := mustHash(t, good)
@@ -370,20 +425,20 @@ func Test_applyXDSConfig_staleACKOnRevert(t *testing.T) {
 	if _, err := c.applyXDSConfig(ctx, "node-1", "default/gw", good); err != nil {
 		t.Fatalf("unexpected apply error: %v", err)
 	}
-	ackAll(c, "node-1", goodVersion)
+	envoy.ackAll(goodVersion)
 	drainQueue(c)
 
 	if _, err := c.applyXDSConfig(ctx, "node-1", "default/gw", bad); err != nil {
 		t.Fatalf("unexpected apply error: %v", err)
 	}
-	c.handleXDSRequest(testStreamID, "node-1", resourcev3.ClusterType, badVersion, "", "")
-	c.handleXDSRequest(testStreamID, "node-1", resourcev3.ListenerType, badVersion, "", "")
+	envoy.ack(resourcev3.ClusterType, badVersion)
+	envoy.ack(resourcev3.ListenerType, badVersion)
 
 	if _, err := c.applyXDSConfig(ctx, "node-1", "default/gw", good); err != nil {
 		t.Fatalf("unexpected apply error: %v", err)
 	}
-	c.handleXDSRequest(testStreamID, "node-1", resourcev3.ClusterType, goodVersion, "", "")
-	c.handleXDSRequest(testStreamID, "node-1", resourcev3.ListenerType, goodVersion, "", "")
+	envoy.ack(resourcev3.ClusterType, goodVersion)
+	envoy.ack(resourcev3.ListenerType, goodVersion)
 	drainQueue(c)
 
 	pending, err := c.applyXDSConfig(ctx, "node-1", "default/gw", good)
@@ -393,7 +448,7 @@ func Test_applyXDSConfig_staleACKOnRevert(t *testing.T) {
 
 	// Envoy finally answers B's RDS response: it rejects it, still holding A.
 	// That NACK is the only confirmation that RDS is on A.
-	nack(c, "node-1", resourcev3.RouteType, badVersion, goodVersion, "rds-b", "bad B")
+	envoy.nack(resourcev3.RouteType, badVersion, goodVersion, "rds-b", "bad B")
 	if keys := drainQueue(c); len(keys) != 1 || keys[0] != "default/gw" {
 		t.Errorf("completing the ACK set should requeue the gateway once, got %v", keys)
 	}
@@ -406,6 +461,7 @@ func Test_applyXDSConfig_staleACKOnRevert(t *testing.T) {
 func Test_applyXDSConfig_revertAfterNACK(t *testing.T) {
 	// Ensure recovery when user reverts back to good config.
 	c := newTestXDSController(t)
+	envoy := openEnvoyStream(c, "node-1")
 	ctx := context.Background()
 	good := testResources()
 	goodVersion := mustHash(t, good)
@@ -416,15 +472,15 @@ func Test_applyXDSConfig_revertAfterNACK(t *testing.T) {
 	if _, err := c.applyXDSConfig(ctx, "node-1", "default/gw", good); err != nil {
 		t.Fatalf("unexpected apply error: %v", err)
 	}
-	ackAll(c, "node-1", goodVersion)
+	envoy.ackAll(goodVersion)
 	drainQueue(c)
 
 	if _, err := c.applyXDSConfig(ctx, "node-1", "default/gw", bad); err != nil {
 		t.Fatalf("unexpected apply error: %v", err)
 	}
-	c.handleXDSRequest(testStreamID, "node-1", resourcev3.ClusterType, badVersion, "", "")
-	c.handleXDSRequest(testStreamID, "node-1", resourcev3.ListenerType, badVersion, "", "")
-	nack(c, "node-1", resourcev3.RouteType, badVersion, goodVersion, "rds-b", "bad regex in B")
+	envoy.ack(resourcev3.ClusterType, badVersion)
+	envoy.ack(resourcev3.ListenerType, badVersion)
+	envoy.nack(resourcev3.RouteType, badVersion, goodVersion, "rds-b", "bad regex in B")
 	drainQueue(c)
 
 	pending, err := c.applyXDSConfig(ctx, "node-1", "default/gw", bad)
@@ -437,8 +493,8 @@ func Test_applyXDSConfig_revertAfterNACK(t *testing.T) {
 	if _, err := c.applyXDSConfig(ctx, "node-1", "default/gw", good); err != nil {
 		t.Fatalf("unexpected apply error: %v", err)
 	}
-	c.handleXDSRequest(testStreamID, "node-1", resourcev3.ClusterType, goodVersion, "", "")
-	c.handleXDSRequest(testStreamID, "node-1", resourcev3.ListenerType, goodVersion, "", "")
+	envoy.ack(resourcev3.ClusterType, goodVersion)
+	envoy.ack(resourcev3.ListenerType, goodVersion)
 	drainQueue(c)
 
 	pending, err = c.applyXDSConfig(ctx, "node-1", "default/gw", good)
@@ -452,6 +508,7 @@ func Test_applyXDSConfig_retainsAcksWhenPushFails(t *testing.T) {
 	// to the version Envoy kept, the cache sees matching versions and never
 	// responds, so the retained ACKs are the only path to Programmed.
 	c := newTestXDSController(t)
+	envoy := openEnvoyStream(c, "node-1")
 	ctx := context.Background()
 	good := testResources()
 	goodVersion := mustHash(t, good)
@@ -461,7 +518,7 @@ func Test_applyXDSConfig_retainsAcksWhenPushFails(t *testing.T) {
 	if _, err := c.applyXDSConfig(ctx, "node-1", "default/gw", good); err != nil {
 		t.Fatalf("unexpected apply error: %v", err)
 	}
-	ackAll(c, "node-1", goodVersion)
+	envoy.ackAll(goodVersion)
 	drainQueue(c)
 
 	if _, err := c.applyXDSConfig(ctx, "node-1", "default/gw", bad); err == nil {
@@ -481,11 +538,12 @@ func Test_applyXDSConfig_ackBeforeFirstSync(t *testing.T) {
 	// configuration and reports its version before any gateway sync has
 	// registered state.
 	c := newTestXDSController(t)
+	envoy := openEnvoyStream(c, "node-1")
 	ctx := context.Background()
 	resources := testResources()
 	version := mustHash(t, resources)
 
-	ackAll(c, "node-1", version)
+	envoy.ackAll(version)
 	if keys := drainQueue(c); len(keys) != 0 {
 		t.Errorf("requests for an unregistered node should not requeue anything, got %v", keys)
 	}
@@ -498,6 +556,7 @@ func Test_applyXDSConfig_ackBeforeFirstSync(t *testing.T) {
 
 func Test_forgetXDSState(t *testing.T) {
 	c := newTestXDSController(t)
+	envoy := openEnvoyStream(c, "node-1")
 	ctx := context.Background()
 	resources := testResources()
 	version := mustHash(t, resources)
@@ -508,7 +567,7 @@ func Test_forgetXDSState(t *testing.T) {
 	c.forgetXDSState("node-1")
 
 	// Requests for a forgotten node must not requeue the deleted gateway.
-	c.handleXDSRequest(testStreamID, "node-1", resourcev3.RouteType, version, "", "")
+	envoy.ack(resourcev3.RouteType, version)
 	if keys := drainQueue(c); len(keys) != 0 {
 		t.Errorf("requests after forgetXDSState should not requeue, got %v", keys)
 	}
@@ -516,6 +575,7 @@ func Test_forgetXDSState(t *testing.T) {
 
 func Test_applyXDSConfig_containerRecreate(t *testing.T) {
 	c := newTestXDSController(t)
+	envoy := openEnvoyStream(c, "node-1")
 	ctx := context.Background()
 	resources := testResources()
 	version := mustHash(t, resources)
@@ -523,7 +583,7 @@ func Test_applyXDSConfig_containerRecreate(t *testing.T) {
 	if _, err := c.applyXDSConfig(ctx, "node-1", "default/gw", resources); err != nil {
 		t.Fatalf("unexpected apply error: %v", err)
 	}
-	ackAll(c, "node-1", version)
+	envoy.ackAll(version)
 	drainQueue(c)
 	if pending, err := c.applyXDSConfig(ctx, "node-1", "default/gw", resources); err != nil || pending {
 		t.Fatalf("precondition: config should be programmed, got err=%v pending=%v", err, pending)
@@ -538,7 +598,7 @@ func Test_applyXDSConfig_containerRecreate(t *testing.T) {
 	}
 
 	// The new Envoy connects with nothing, receives the snapshot and ACKs it.
-	ackAll(c, "node-1", version)
+	envoy.ackAll(version)
 	if keys := drainQueue(c); len(keys) != 1 || keys[0] != "default/gw" {
 		t.Errorf("the new Envoy's full ACK should requeue the gateway once, got %v", keys)
 	}
@@ -557,6 +617,7 @@ func Test_applyXDSConfig_multiTypeNACK(t *testing.T) {
 	// different status message each sync. Per-type errors keep the storm
 	// idempotent.
 	c := newTestXDSController(t)
+	envoy := openEnvoyStream(c, "node-1")
 	ctx := context.Background()
 	resources := testResources()
 	version := mustHash(t, resources)
@@ -564,13 +625,13 @@ func Test_applyXDSConfig_multiTypeNACK(t *testing.T) {
 	if _, err := c.applyXDSConfig(ctx, "node-1", "default/gw", resources); err != nil {
 		t.Fatalf("unexpected apply error: %v", err)
 	}
-	c.handleXDSRequest(testStreamID, "node-1", resourcev3.ClusterType, version, "", "")
+	envoy.ack(resourcev3.ClusterType, version)
 
-	nack(c, "node-1", resourcev3.ListenerType, version, "", "lds-0", "bad listener")
+	envoy.nack(resourcev3.ListenerType, version, "", "lds-0", "bad listener")
 	if keys := drainQueue(c); len(keys) != 1 || keys[0] != "default/gw" {
 		t.Errorf("first NACK should requeue the gateway once, got %v", keys)
 	}
-	nack(c, "node-1", resourcev3.RouteType, version, "", "rds-0", "bad route")
+	envoy.nack(resourcev3.RouteType, version, "", "rds-0", "bad route")
 	if keys := drainQueue(c); len(keys) != 1 || keys[0] != "default/gw" {
 		t.Errorf("a second type's NACK should requeue the gateway once, got %v", keys)
 	}
@@ -578,8 +639,8 @@ func Test_applyXDSConfig_multiTypeNACK(t *testing.T) {
 	// The NACK storm repeats both complaints under fresh nonces; nothing
 	// changed, so no requeues.
 	for i := 0; i < 3; i++ {
-		nack(c, "node-1", resourcev3.ListenerType, version, "", fmt.Sprintf("lds-%d", i+1), "bad listener")
-		nack(c, "node-1", resourcev3.RouteType, version, "", fmt.Sprintf("rds-%d", i+1), "bad route")
+		envoy.nack(resourcev3.ListenerType, version, "", fmt.Sprintf("lds-%d", i+1), "bad listener")
+		envoy.nack(resourcev3.RouteType, version, "", fmt.Sprintf("rds-%d", i+1), "bad route")
 	}
 	if keys := drainQueue(c); len(keys) != 0 {
 		t.Errorf("repeated alternating NACKs must not requeue the gateway, got %v", keys)
@@ -595,7 +656,7 @@ func Test_applyXDSConfig_multiTypeNACK(t *testing.T) {
 
 	// LDS recovers and ACKs the current version: its complaint is dropped and
 	// the gateway requeued so the status narrows to the remaining error.
-	c.handleXDSRequest(testStreamID, "node-1", resourcev3.ListenerType, version, "", "")
+	envoy.ack(resourcev3.ListenerType, version)
 	if keys := drainQueue(c); len(keys) != 1 || keys[0] != "default/gw" {
 		t.Errorf("a recovering type should requeue the gateway once, got %v", keys)
 	}
@@ -615,6 +676,7 @@ func Test_applyXDSConfig_nackOfCurrentVersionResend(t *testing.T) {
 	// arrives later to correct the record, because the cache has already
 	// marked both routes as returned and goes silent.
 	c := newTestXDSController(t)
+	envoy := openEnvoyStream(c, "node-1")
 	ctx := context.Background()
 	resources := testResources()
 	resources[resourcev3.RouteType] = []envoyproxytypes.Resource{
@@ -626,7 +688,7 @@ func Test_applyXDSConfig_nackOfCurrentVersionResend(t *testing.T) {
 	if _, err := c.applyXDSConfig(ctx, "node-1", "default/gw", resources); err != nil {
 		t.Fatalf("unexpected apply error: %v", err)
 	}
-	ackAll(c, "node-1", version)
+	envoy.ackAll(version)
 	drainQueue(c)
 	if pending, err := c.applyXDSConfig(ctx, "node-1", "default/gw", resources); err != nil || pending {
 		t.Fatalf("precondition: config should be programmed, got err=%v pending=%v", err, pending)
@@ -634,7 +696,7 @@ func Test_applyXDSConfig_nackOfCurrentVersionResend(t *testing.T) {
 
 	// Envoy subscribes to the second route; the cache responds again under the
 	// same version and Envoy rejects it, still reporting the current version.
-	nack(c, "node-1", resourcev3.RouteType, version, version, "rds-resend", "bad route-8080")
+	envoy.nack(resourcev3.RouteType, version, version, "rds-resend", "bad route-8080")
 	if keys := drainQueue(c); len(keys) != 1 || keys[0] != "default/gw" {
 		t.Errorf("a NACK of the current version should requeue the gateway once, got %v", keys)
 	}
@@ -645,7 +707,7 @@ func Test_applyXDSConfig_nackOfCurrentVersionResend(t *testing.T) {
 
 	// A reconnecting Envoy replays the rejection under a fresh nonce; nothing
 	// changed, so no requeue.
-	nack(c, "node-1", resourcev3.RouteType, version, version, "rds-resend-2", "bad route-8080")
+	envoy.nack(resourcev3.RouteType, version, version, "rds-resend-2", "bad route-8080")
 	if keys := drainQueue(c); len(keys) != 0 {
 		t.Errorf("a repeated identical NACK should not requeue the gateway, got %v", keys)
 	}
@@ -658,6 +720,7 @@ func Test_applyXDSConfig_staleNACKOnDroppedType(t *testing.T) {
 	// no RDS traffic ever follows to clear it, and the error would wedge
 	// Programmed=False on a healthy gateway.
 	c := newTestXDSController(t)
+	envoy := openEnvoyStream(c, "node-1")
 	ctx := context.Background()
 	withRoutes := testResources()
 	withRoutesVersion := mustHash(t, withRoutes)
@@ -669,22 +732,22 @@ func Test_applyXDSConfig_staleNACKOnDroppedType(t *testing.T) {
 	if _, err := c.applyXDSConfig(ctx, "node-1", "default/gw", withRoutes); err != nil {
 		t.Fatalf("unexpected apply error: %v", err)
 	}
-	c.handleXDSRequest(testStreamID, "node-1", resourcev3.ClusterType, withRoutesVersion, "", "")
-	c.handleXDSRequest(testStreamID, "node-1", resourcev3.ListenerType, withRoutesVersion, "", "")
-	nack(c, "node-1", resourcev3.RouteType, withRoutesVersion, "", "rds-v1", "bad regex")
+	envoy.ack(resourcev3.ClusterType, withRoutesVersion)
+	envoy.ack(resourcev3.ListenerType, withRoutesVersion)
+	envoy.nack(resourcev3.RouteType, withRoutesVersion, "", "rds-v1", "bad regex")
 	drainQueue(c)
 
 	// The listeners are removed; CDS and LDS confirm the new version.
 	if _, err := c.applyXDSConfig(ctx, "node-1", "default/gw", clustersOnly); err != nil {
 		t.Fatalf("unexpected apply error: %v", err)
 	}
-	c.handleXDSRequest(testStreamID, "node-1", resourcev3.ClusterType, clustersOnlyVersion, "", "")
-	c.handleXDSRequest(testStreamID, "node-1", resourcev3.ListenerType, clustersOnlyVersion, "", "")
+	envoy.ack(resourcev3.ClusterType, clustersOnlyVersion)
+	envoy.ack(resourcev3.ListenerType, clustersOnlyVersion)
 	drainQueue(c)
 
 	// The cache's resend of the old RDS snapshot was still in flight; Envoy's
 	// NACK of it arrives last.
-	c.handleXDSRequest(testStreamID, "node-1", resourcev3.RouteType, "", "rds-v1", "bad regex")
+	envoy.request(resourcev3.RouteType, "", "rds-v1", "bad regex")
 	if keys := drainQueue(c); len(keys) != 0 {
 		t.Errorf("a stale NACK on a dropped type should not requeue the gateway, got %v", keys)
 	}
@@ -700,10 +763,11 @@ func Test_applyXDSConfig_nackBeforeFirstSync(t *testing.T) {
 	// attribute it to, the NACK must be ignored rather than read as an
 	// acknowledgement of the current (still unknown) configuration.
 	c := newTestXDSController(t)
+	envoy := openEnvoyStream(c, "node-1")
 	ctx := context.Background()
 	resources := testResources()
 
-	nack(c, "node-1", resourcev3.RouteType, "stale-version", "", "rds-stale", "stale snapshot bad")
+	envoy.nack(resourcev3.RouteType, "stale-version", "", "rds-stale", "stale snapshot bad")
 	if keys := drainQueue(c); len(keys) != 0 {
 		t.Errorf("a NACK before the first sync should not requeue anything, got %v", keys)
 	}
@@ -711,5 +775,21 @@ func Test_applyXDSConfig_nackBeforeFirstSync(t *testing.T) {
 	pending, err := c.applyXDSConfig(ctx, "node-1", "default/gw", resources)
 	if err != nil || !pending {
 		t.Fatalf("the first sync should push and report pending without error, got err=%v pending=%v", err, pending)
+	}
+}
+
+func Test_streamCloseDropsResponseTracking(t *testing.T) {
+	// Stream IDs are never reused, so the tracking entries of a closed stream
+	// can only leak; the close callback must drop them.
+	c := newTestXDSController(t)
+	envoy := openEnvoyStream(c, "node-1")
+
+	envoy.respond(resourcev3.RouteType, "v1", "rds-1")
+	envoy.close()
+
+	c.xdsResponsesMu.Lock()
+	defer c.xdsResponsesMu.Unlock()
+	if len(c.xdsResponses) != 0 {
+		t.Errorf("closing the stream should drop its response tracking, got %v", c.xdsResponses)
 	}
 }
