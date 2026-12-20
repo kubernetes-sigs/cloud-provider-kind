@@ -106,9 +106,8 @@ func TestGatewayDeleteFromRelist(t *testing.T) {
 func newTestXDSController(t *testing.T) *Controller {
 	t.Helper()
 	c := &Controller{
-		xdscache:     cachev3.NewSnapshotCache(false, cachev3.IDHash{}, nil),
-		xdsState:     make(map[string]*xdsNodeState),
-		xdsResponses: make(map[xdsResponseKey]xdsResponse),
+		xdscache: cachev3.NewSnapshotCache(false, cachev3.IDHash{}, nil),
+		xdsState: make(map[string]*xdsNodeState),
 		gatewayqueue: workqueue.NewTypedRateLimitingQueueWithConfig(
 			workqueue.DefaultTypedControllerRateLimiter[string](),
 			workqueue.TypedRateLimitingQueueConfig[string]{Name: "gateway-test"},
@@ -151,7 +150,7 @@ type envoyStream struct {
 var nextStreamID atomic.Int64
 
 func openEnvoyStream(c *Controller, nodeID string) *envoyStream {
-	return &envoyStream{cb: &xdsCallbacks{ctrl: c}, id: nextStreamID.Add(1), nodeID: nodeID}
+	return &envoyStream{cb: newXDSCallbacks(c), id: nextStreamID.Add(1), nodeID: nodeID}
 }
 
 // request sends a DiscoveryRequest: an initial request or an ACK when
@@ -787,9 +786,9 @@ func Test_streamCloseDropsResponseTracking(t *testing.T) {
 	envoy.respond(resourcev3.RouteType, "v1", "rds-1")
 	envoy.close()
 
-	c.xdsResponsesMu.Lock()
-	defer c.xdsResponsesMu.Unlock()
-	if len(c.xdsResponses) != 0 {
-		t.Errorf("closing the stream should drop its response tracking, got %v", c.xdsResponses)
+	envoy.cb.mu.Lock()
+	defer envoy.cb.mu.Unlock()
+	if len(envoy.cb.responses) != 0 {
+		t.Errorf("closing the stream should drop its response tracking, got %v", envoy.cb.responses)
 	}
 }

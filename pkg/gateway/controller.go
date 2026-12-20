@@ -132,8 +132,6 @@ type Controller struct {
 	xdsLocalPort    int
 	xdsStateMu      sync.Mutex
 	xdsState        map[string]*xdsNodeState
-	xdsResponsesMu  sync.Mutex
-	xdsResponses    map[xdsResponseKey]xdsResponse
 
 	tunnelManager *tunnels.TunnelManager
 }
@@ -176,7 +174,6 @@ func New(
 		referenceGrantLister:       referenceGrantInformer.Lister(),
 		referenceGrantListerSynced: referenceGrantInformer.Informer().HasSynced,
 		xdsState:                   make(map[string]*xdsNodeState),
-		xdsResponses:               make(map[xdsResponseKey]xdsResponse),
 	}
 	_, err := gatewayClassInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
@@ -429,7 +426,7 @@ func (c *Controller) Run(ctx context.Context) error {
 
 	logger.Info("Starting Envoy proxy controller")
 	c.xdscache = cachev3.NewSnapshotCache(false, cachev3.IDHash{}, nil)
-	c.xdsserver = serverv3.NewServer(ctx, c.xdscache, &xdsCallbacks{ctrl: c})
+	c.xdsserver = serverv3.NewServer(ctx, c.xdscache, newXDSCallbacks(c))
 
 	var grpcOptions []grpc.ServerOption
 	grpcOptions = append(grpcOptions,
@@ -969,7 +966,9 @@ func requestSuccess(req *discoveryv3.DiscoveryRequest) (bool, string) {
 // request, an ACK or a NACK. The request's version_info names the last
 // version Envoy accepted for the type — on a NACK too, where it is NOT the
 // rejected version — and its response_nonce names the response it answers.
-func (c *Controller) handleXDSRequest(streamID int64, req *discoveryv3.DiscoveryRequest) {
+// lastResponse is the latest response sent on the request's stream for its
+// type, as the callbacks track it; haveResponse is false when none was sent.
+func (c *Controller) handleXDSRequest(req *discoveryv3.DiscoveryRequest, lastResponse xdsResponse, haveResponse bool) {
 	nodeID := req.Node.GetId()
 	if nodeID == "" {
 		return
@@ -977,8 +976,6 @@ func (c *Controller) handleXDSRequest(streamID int64, req *discoveryv3.Discovery
 	typeURL := req.TypeUrl
 	versionInfo := req.VersionInfo
 	rejected, reason := requestSuccess(req)
-
-	lastResponse, haveResponse := c.lastXDSResponse(streamID, typeURL)
 
 	c.xdsStateMu.Lock()
 	state, ok := c.xdsState[nodeID]
@@ -1036,6 +1033,23 @@ func (c *Controller) forgetXDSState(nodeID string) {
 	delete(c.xdsState, nodeID)
 }
 
+var _ serverv3.Callbacks = &xdsCallbacks{}
+
+// xdsCallbacks receives the sotw server's stream events. It owns the
+// per-stream state: the latest response sent for each stream and type URL,
+// so that a request's response_nonce can be correlated with the response it
+// answers. Node-level ACK/NACK state stays with the controller.
+type xdsCallbacks struct {
+	ctrl *Controller
+
+	mu        sync.Mutex
+	responses map[xdsResponseKey]xdsResponse
+}
+
+func newXDSCallbacks(ctrl *Controller) *xdsCallbacks {
+	return &xdsCallbacks{ctrl: ctrl, responses: make(map[xdsResponseKey]xdsResponse)}
+}
+
 // xdsResponseKey identifies the stream and type URL a DiscoveryResponse was
 // sent on.
 type xdsResponseKey struct {
@@ -1044,46 +1058,40 @@ type xdsResponseKey struct {
 }
 
 // xdsResponse is the version and nonce of the latest response sent to Envoy
-// for one stream and type URL, kept so that requests can be correlated with
-// the response they answer.
+// for one stream and type URL.
 type xdsResponse struct {
 	version string
 	nonce   string
 }
 
-// recordXDSResponse remembers the latest response sent on a stream for a type
+// recordResponse remembers the latest response sent on a stream for a type
 // URL. The sotw server assigns the nonce and invokes OnStreamResponse before
 // handing the response to gRPC, so the entry is always in place before
 // Envoy's answer can arrive.
-func (c *Controller) recordXDSResponse(streamID int64, resp *discoveryv3.DiscoveryResponse) {
-	c.xdsResponsesMu.Lock()
-	defer c.xdsResponsesMu.Unlock()
-	c.xdsResponses[xdsResponseKey{streamID: streamID, typeURL: resp.TypeUrl}] = xdsResponse{version: resp.VersionInfo, nonce: resp.Nonce}
+func (cb *xdsCallbacks) recordResponse(streamID int64, resp *discoveryv3.DiscoveryResponse) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	cb.responses[xdsResponseKey{streamID: streamID, typeURL: resp.TypeUrl}] = xdsResponse{version: resp.VersionInfo, nonce: resp.Nonce}
 }
 
-// lastXDSResponse returns the latest response sent on a stream for a type URL.
-func (c *Controller) lastXDSResponse(streamID int64, typeURL string) (xdsResponse, bool) {
-	c.xdsResponsesMu.Lock()
-	defer c.xdsResponsesMu.Unlock()
-	response, ok := c.xdsResponses[xdsResponseKey{streamID: streamID, typeURL: typeURL}]
+// lastResponse returns the latest response sent on a stream for a type URL.
+func (cb *xdsCallbacks) lastResponse(streamID int64, typeURL string) (xdsResponse, bool) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	response, ok := cb.responses[xdsResponseKey{streamID: streamID, typeURL: typeURL}]
 	return response, ok
 }
 
-// forgetXDSStream drops the response tracking for a closed stream.
-func (c *Controller) forgetXDSStream(streamID int64) {
-	c.xdsResponsesMu.Lock()
-	defer c.xdsResponsesMu.Unlock()
-	for key := range c.xdsResponses {
+// forgetStream drops the response tracking for a closed stream. Stream IDs
+// are never reused, so the entries could only leak.
+func (cb *xdsCallbacks) forgetStream(streamID int64) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	for key := range cb.responses {
 		if key.streamID == streamID {
-			delete(c.xdsResponses, key)
+			delete(cb.responses, key)
 		}
 	}
-}
-
-var _ serverv3.Callbacks = &xdsCallbacks{}
-
-type xdsCallbacks struct {
-	ctrl *Controller
 }
 
 func (cb *xdsCallbacks) OnStreamOpen(ctx context.Context, id int64, typ string) error {
@@ -1096,16 +1104,17 @@ func (cb *xdsCallbacks) OnStreamClosed(ctx context.Context, id int64, node *core
 		nodeID = node.GetId()
 	}
 	klog.V(2).Infof("xDS stream %d closed for node %s", id, nodeID)
-	cb.ctrl.forgetXDSStream(id)
+	cb.forgetStream(id)
 }
 func (cb *xdsCallbacks) OnStreamRequest(ctx context.Context, id int64, req *discoveryv3.DiscoveryRequest) error {
 	klog.V(5).Infof("xDS stream %d received request for type %s from node %s", id, req.TypeUrl, req.Node.GetId())
-	cb.ctrl.handleXDSRequest(id, req)
+	lastResponse, haveResponse := cb.lastResponse(id, req.TypeUrl)
+	cb.ctrl.handleXDSRequest(req, lastResponse, haveResponse)
 	return nil
 }
 func (cb *xdsCallbacks) OnStreamResponse(ctx context.Context, id int64, req *discoveryv3.DiscoveryRequest, resp *discoveryv3.DiscoveryResponse) {
 	klog.V(5).Infof("xDS stream %d sent response for type %s to node %s", id, resp.TypeUrl, req.Node.GetId())
-	cb.ctrl.recordXDSResponse(id, resp)
+	cb.recordResponse(id, resp)
 }
 func (cb *xdsCallbacks) OnFetchRequest(ctx context.Context, req *discoveryv3.DiscoveryRequest) error {
 	klog.V(5).Infof("xDS fetch request received for type %s from node %s", req.TypeUrl, req.Node.GetId())
