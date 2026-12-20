@@ -474,7 +474,7 @@ func createListenerFilters() []*listener.ListenerFilter {
 	tlsInspectorConfig, _ := anypb.New(&tlsinspector.TlsInspector{})
 	return []*listener.ListenerFilter{
 		{
-			Name: wellknown.TlsInspector,
+			Name: wellknown.TLSInspector,
 			ConfigType: &listener.ListenerFilter_TypedConfig{
 				TypedConfig: tlsInspectorConfig,
 			},
