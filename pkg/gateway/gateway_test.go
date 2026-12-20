@@ -1,14 +1,17 @@
 package gateway
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	envoyproxytypes "github.com/envoyproxy/go-control-plane/pkg/cache/types"
 	resourcev3 "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/ptr"
@@ -163,7 +166,7 @@ func Test_buildEnvoyResourcesForGateway_stableHash(t *testing.T) {
 		}
 	}
 	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
-	// The implicit virtual hoss should sort predictably
+	// The implicit virtual hosts should sort predictably
 	for _, route := range []*gatewayv1.HTTPRoute{
 		newRoute("route-a", []gatewayv1.Hostname{"a.example.com", "b.example.com"}, "/x"),
 		newRoute("route-b", []gatewayv1.Hostname{"b.example.com", "c.example.com"}, "/y"),
@@ -332,5 +335,80 @@ func Test_buildEnvoyResourcesForGateway_oldestRouteWins(t *testing.T) {
 	want := []string{"default-z-old-rule0-match0", "default-a-new-rule0-match0"}
 	if !reflect.DeepEqual(names, want) {
 		t.Fatalf("the oldest route must win equal-precedence ties, got %v want %v", names, want)
+	}
+}
+
+func Test_setProgrammedCondition(t *testing.T) {
+	newGw := func(accepted metav1.ConditionStatus) *gatewayv1.Gateway {
+		gw := &gatewayv1.Gateway{
+			ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "default", Generation: 3},
+		}
+		meta.SetStatusCondition(&gw.Status.Conditions, metav1.Condition{
+			Type:   string(gatewayv1.GatewayConditionAccepted),
+			Status: accepted,
+			Reason: "Test",
+		})
+		return gw
+	}
+	tests := []struct {
+		name       string
+		accepted   metav1.ConditionStatus
+		xdsErr     error
+		xdsPending bool
+		wantStatus metav1.ConditionStatus
+		wantReason string
+		wantInMsg  string
+	}{
+		{
+			name:       "not accepted takes precedence over everything",
+			accepted:   metav1.ConditionFalse,
+			xdsErr:     errors.New("bad regex"),
+			xdsPending: true,
+			wantStatus: metav1.ConditionFalse,
+			wantReason: string(gatewayv1.GatewayReasonInvalid),
+			wantInMsg:  "not accepted",
+		},
+		{
+			name:       "xds error takes precedence over pending",
+			accepted:   metav1.ConditionTrue,
+			xdsErr:     errors.New("bad regex"),
+			xdsPending: true,
+			wantStatus: metav1.ConditionFalse,
+			wantReason: "ReconciliationError",
+			wantInMsg:  "bad regex",
+		},
+		{
+			name:       "pending while Envoy has not answered",
+			accepted:   metav1.ConditionTrue,
+			xdsPending: true,
+			wantStatus: metav1.ConditionUnknown,
+			wantReason: string(gatewayv1.GatewayReasonPending),
+			wantInMsg:  "Waiting for Envoy",
+		},
+		{
+			name:       "programmed once Envoy acknowledged",
+			accepted:   metav1.ConditionTrue,
+			wantStatus: metav1.ConditionTrue,
+			wantReason: string(gatewayv1.GatewayReasonProgrammed),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gw := newGw(tt.accepted)
+			setProgrammedCondition(gw, tt.xdsErr, tt.xdsPending)
+			cond := meta.FindStatusCondition(gw.Status.Conditions, string(gatewayv1.GatewayConditionProgrammed))
+			if cond == nil {
+				t.Fatal("Programmed condition was not set")
+			}
+			if cond.Status != tt.wantStatus || cond.Reason != tt.wantReason {
+				t.Errorf("got %s/%s, want %s/%s", cond.Status, cond.Reason, tt.wantStatus, tt.wantReason)
+			}
+			if !strings.Contains(cond.Message, tt.wantInMsg) {
+				t.Errorf("message %q does not contain %q", cond.Message, tt.wantInMsg)
+			}
+			if cond.ObservedGeneration != 3 {
+				t.Errorf("observedGeneration %d, want 3", cond.ObservedGeneration)
+			}
+		})
 	}
 }

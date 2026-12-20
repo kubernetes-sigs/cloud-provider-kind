@@ -17,12 +17,15 @@ limitations under the License.
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -866,7 +869,7 @@ func (s *xdsNodeState) fullyAcked() bool {
 // given snapshot counts as accepted by Envoy.
 //
 // NOTE: requiring RDS whenever both listeners and route configurations are
-// present assumes listeners references a route configuration. That holds
+// present assumes a listener references a route configuration. That holds
 // for HTTP(S) listeners, but when adding support for lower-layer listeners
 // (e.g. TCP listener), this needs updating.
 func requiredACKTypes(resources map[resourcev3.Type][]envoyproxytypes.Resource) sets.Set[string] {
@@ -886,6 +889,14 @@ func computeResourcesHash(resources map[resourcev3.Type][]envoyproxytypes.Resour
 		typeKeys = append(typeKeys, t)
 	}
 	sort.Strings(typeKeys)
+	// Length-prefix every chunk so distinct resource sets cannot concatenate
+	// to the same byte stream.
+	var sizeBuf [binary.MaxVarintLen64]byte
+	writeChunk := func(b []byte) {
+		n := binary.PutUvarint(sizeBuf[:], uint64(len(b)))
+		h.Write(sizeBuf[:n])
+		h.Write(b)
+	}
 	for _, t := range typeKeys {
 		rs := resources[t]
 		serialised := make([][]byte, len(rs))
@@ -896,21 +907,19 @@ func computeResourcesHash(resources map[resourcev3.Type][]envoyproxytypes.Resour
 			}
 			serialised[i] = b
 		}
-		sort.Slice(serialised, func(i, j int) bool {
-			return string(serialised[i]) < string(serialised[j])
-		})
-		h.Write([]byte(t))
+		slices.SortFunc(serialised, bytes.Compare)
+		writeChunk([]byte(t))
 		for _, b := range serialised {
-			h.Write(b)
+			writeChunk(b)
 		}
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func (c *Controller) applyXDSConfig(ctx context.Context, nodeID, gatewayKey string, resources map[resourcev3.Type][]envoyproxytypes.Resource) (xdsErr error, pending bool) {
+func (c *Controller) applyXDSConfig(ctx context.Context, nodeID, gatewayKey string, resources map[resourcev3.Type][]envoyproxytypes.Resource) (pending bool, xdsErr error) {
 	version, err := computeResourcesHash(resources)
 	if err != nil {
-		return err, false
+		return false, err
 	}
 
 	c.xdsStateMu.Lock()
@@ -933,16 +942,16 @@ func (c *Controller) applyXDSConfig(ctx context.Context, nodeID, gatewayKey stri
 			state.version = "" // force a re-push on the next sync
 			state.reinstateAcks(prunedAcks)
 			c.xdsStateMu.Unlock()
-			return err, false
+			return false, err
 		}
 	}
 
 	c.xdsStateMu.Lock()
 	defer c.xdsStateMu.Unlock()
 	if err := state.nackError(); err != nil {
-		return err, false
+		return false, err
 	}
-	return nil, !state.fullyAcked()
+	return !state.fullyAcked(), nil
 }
 
 // handleXDSRequest processes a DiscoveryRequest from Envoy: an initial

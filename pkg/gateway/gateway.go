@@ -130,7 +130,7 @@ func (c *Controller) syncGateway(ctx context.Context, key string) error {
 		// is only programmed once Envoy ACKs it, and a NACK (e.g. for an
 		// invalid regex Envoy rejects at load time) surfaces as an error here
 		// on the resync triggered by the NACK callback.
-		xdsErr, xdsPending = c.applyXDSConfig(ctx, containerName, key, envoyResources)
+		xdsPending, xdsErr = c.applyXDSConfig(ctx, containerName, key, envoyResources)
 
 		// forward traffic from the host on Mac and Windows
 		if c.tunnelManager != nil {
