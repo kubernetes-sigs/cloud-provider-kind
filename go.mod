@@ -3,7 +3,7 @@ module sigs.k8s.io/cloud-provider-kind
 go 1.27.0
 
 require (
-	github.com/envoyproxy/go-control-plane v0.14.0
+	github.com/envoyproxy/go-control-plane v0.15.0
 	github.com/envoyproxy/go-control-plane/envoy v1.40.1-0.20261014170222-9c4befd3c419
 	github.com/google/go-cmp v0.7.0
 	github.com/lithammer/dedent v1.1.0
