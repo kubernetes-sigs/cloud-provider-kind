@@ -44,6 +44,9 @@ var standardFeatureNames = []features.FeatureName{
 	features.SupportHTTPRouteParentRefPort,
 	features.SupportHTTPRouteQueryParamMatching,
 	features.SupportHTTPRouteRequestTimeout,
+	// Include when we go to 1.7
+	// features.SupportHTTPRouteRetryCodes,
+	// features.SupportHTTPRouteRetryConnectionError,
 }
 
 // experimentalFeatureNames are only advertised when the experimental CRDs are
@@ -55,6 +58,9 @@ var experimentalFeatureNames = []features.FeatureName{
 	"HTTPRouteExternalAuthForwardBody",
 	"HTTPRouteExternalAuthGRPC",
 	"HTTPRouteExternalAuthHTTP",
+	// Remove when we go to 1.7
+	"HTTPRouteRetry",
+	"HTTPRouteRetryConnectionError",
 }
 
 // supportedFeatures is the sorted list of Gateway API features that

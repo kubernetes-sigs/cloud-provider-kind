@@ -7,6 +7,9 @@ import (
 	"time"
 
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -131,6 +134,12 @@ func makeRuleWithMatch(match gatewayv1.HTTPRouteMatch) gatewayv1.HTTPRouteRule {
 func makeRuleWithTimeouts(timeouts *gatewayv1.HTTPRouteTimeouts) gatewayv1.HTTPRouteRule {
 	rule := makeRuleWithBackend("svc")
 	rule.Timeouts = timeouts
+	return rule
+}
+
+func makeRuleWithRetry(retry *gatewayv1.HTTPRouteRetry) gatewayv1.HTTPRouteRule {
+	rule := makeRuleWithBackend("svc")
+	rule.Retry = retry
 	return rule
 }
 
@@ -374,6 +383,31 @@ func TestTranslateHTTPRouteToEnvoyRoutes(t *testing.T) {
 			wantAcceptedFalse: true,
 		},
 		{
+			name: "negative retry attempts - fully invalid",
+			rules: []gatewayv1.HTTPRouteRule{
+				makeRuleWithRetry(&gatewayv1.HTTPRouteRetry{Attempts: ptr.To(-1)}),
+			},
+			wantAcceptedFalse: true,
+		},
+		{
+			name: "retry code out of range - fully invalid",
+			rules: []gatewayv1.HTTPRouteRule{
+				makeRuleWithRetry(&gatewayv1.HTTPRouteRetry{
+					Codes: []gatewayv1.HTTPRouteRetryStatusCode{200},
+				}),
+			},
+			wantAcceptedFalse: true,
+		},
+		{
+			name: "negative retry backoff - fully invalid",
+			rules: []gatewayv1.HTTPRouteRule{
+				makeRuleWithRetry(&gatewayv1.HTTPRouteRetry{
+					Backoff: ptr.To(gatewayv1.Duration("-1s")),
+				}),
+			},
+			wantAcceptedFalse: true,
+		},
+		{
 			name: "negative backendRequest timeout on one of two rules - partially invalid",
 			rules: []gatewayv1.HTTPRouteRule{
 				makeRuleWithBackend("svc"),
@@ -459,7 +493,7 @@ func TestTranslateHTTPRouteToEnvoyRoutes(t *testing.T) {
 	}
 }
 
-func TestTranslateHTTPRouteToEnvoyRoutes_timeouts(t *testing.T) {
+func TestTranslateHTTPRouteToEnvoyRoutes_timeoutsAndRetry(t *testing.T) {
 	svc := makeService("default", "svc", 80)
 	svcLister := newMockServiceLister(svc)
 	noGrants := newFakeReferenceGrantLister(nil, nil)
@@ -467,16 +501,17 @@ func TestTranslateHTTPRouteToEnvoyRoutes_timeouts(t *testing.T) {
 	tests := []struct {
 		name     string
 		timeouts *gatewayv1.HTTPRouteTimeouts
+		retry    *gatewayv1.HTTPRouteRetry
 		// wantTimeoutSet asserts RouteAction.Timeout holds wantTimeout; unset
 		// means Envoy's own default applies. The explicit zero is how the
 		// spec's "0s disables" overrides that default.
 		wantTimeoutSet bool
 		wantTimeout    time.Duration
-		// wantPerTry zero means no retry policy on the route action at all.
-		wantPerTry time.Duration
+		// wantRetry nil means no retry policy on the route action at all.
+		wantRetry *routev3.RetryPolicy
 	}{
 		{
-			name: "no timeouts stanza",
+			name: "no timeouts or retry stanza",
 		},
 		{
 			name: "request sets the route timeout",
@@ -495,11 +530,13 @@ func TestTranslateHTTPRouteToEnvoyRoutes_timeouts(t *testing.T) {
 			wantTimeout:    0,
 		},
 		{
-			name: "backendRequest sets the per-try timeout",
+			name: "backendRequest sets the per-try timeout without enabling retries",
 			timeouts: &gatewayv1.HTTPRouteTimeouts{
 				BackendRequest: ptr.To(gatewayv1.Duration("250ms")),
 			},
-			wantPerTry: 250 * time.Millisecond,
+			wantRetry: &routev3.RetryPolicy{
+				PerTryTimeout: durationpb.New(250 * time.Millisecond),
+			},
 		},
 		{
 			name: "zero backendRequest duration disables the per-try timeout",
@@ -515,16 +552,87 @@ func TestTranslateHTTPRouteToEnvoyRoutes_timeouts(t *testing.T) {
 			},
 			wantTimeoutSet: true,
 			wantTimeout:    10 * time.Second,
-			wantPerTry:     250 * time.Millisecond,
+			wantRetry: &routev3.RetryPolicy{
+				PerTryTimeout: durationpb.New(250 * time.Millisecond),
+			},
+		},
+		{
+			name:  "empty retry stanza retries connection errors once",
+			retry: &gatewayv1.HTTPRouteRetry{},
+			wantRetry: &routev3.RetryPolicy{
+				RetryOn:    "connect-failure,reset-before-request,refused-stream",
+				NumRetries: wrapperspb.UInt32(1),
+			},
+		},
+		{
+			name: "codes, attempts and backoff",
+			retry: &gatewayv1.HTTPRouteRetry{
+				Codes:    []gatewayv1.HTTPRouteRetryStatusCode{500, 503},
+				Attempts: ptr.To(3),
+				Backoff:  ptr.To(gatewayv1.Duration("100ms")),
+			},
+			wantRetry: &routev3.RetryPolicy{
+				RetryOn:              "connect-failure,reset-before-request,refused-stream,retriable-status-codes",
+				NumRetries:           wrapperspb.UInt32(3),
+				RetriableStatusCodes: []uint32{500, 503},
+				RetryBackOff: &routev3.RetryPolicy_RetryBackOff{
+					BaseInterval: durationpb.New(100 * time.Millisecond),
+				},
+			},
+		},
+		{
+			name: "zero backoff keeps Envoy's default base interval",
+			retry: &gatewayv1.HTTPRouteRetry{
+				Backoff: ptr.To(gatewayv1.Duration("0s")),
+			},
+			wantRetry: &routev3.RetryPolicy{
+				RetryOn:    "connect-failure,reset-before-request,refused-stream",
+				NumRetries: wrapperspb.UInt32(1),
+			},
+		},
+		{
+			name: "zero attempts disables retries",
+			retry: &gatewayv1.HTTPRouteRetry{
+				Codes:    []gatewayv1.HTTPRouteRetryStatusCode{503},
+				Attempts: ptr.To(0),
+			},
+		},
+		{
+			name: "zero attempts keeps the per-try timeout",
+			timeouts: &gatewayv1.HTTPRouteTimeouts{
+				BackendRequest: ptr.To(gatewayv1.Duration("250ms")),
+			},
+			retry: &gatewayv1.HTTPRouteRetry{Attempts: ptr.To(0)},
+			wantRetry: &routev3.RetryPolicy{
+				PerTryTimeout: durationpb.New(250 * time.Millisecond),
+			},
+		},
+		{
+			name: "backendRequest and retry share one policy",
+			timeouts: &gatewayv1.HTTPRouteTimeouts{
+				BackendRequest: ptr.To(gatewayv1.Duration("250ms")),
+			},
+			retry: &gatewayv1.HTTPRouteRetry{
+				Codes:    []gatewayv1.HTTPRouteRetryStatusCode{502},
+				Attempts: ptr.To(2),
+			},
+			wantRetry: &routev3.RetryPolicy{
+				RetryOn:              "connect-failure,reset-before-request,refused-stream,retriable-status-codes",
+				NumRetries:           wrapperspb.UInt32(2),
+				RetriableStatusCodes: []uint32{502},
+				PerTryTimeout:        durationpb.New(250 * time.Millisecond),
+			},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			rule := makeRuleWithTimeouts(tt.timeouts)
+			rule.Retry = tt.retry
 			route := &gatewayv1.HTTPRoute{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-route", Namespace: "default", Generation: 1},
 				Spec: gatewayv1.HTTPRouteSpec{
-					Rules: []gatewayv1.HTTPRouteRule{makeRuleWithTimeouts(tt.timeouts)},
+					Rules: []gatewayv1.HTTPRouteRule{rule},
 				},
 			}
 
@@ -549,22 +657,16 @@ func TestTranslateHTTPRouteToEnvoyRoutes_timeouts(t *testing.T) {
 				t.Errorf("RouteAction.Timeout = %v, want unset", timeout.AsDuration())
 			}
 
-			retry := action.Route.RetryPolicy
-			if tt.wantPerTry == 0 {
-				if retry != nil {
-					t.Fatalf("RetryPolicy = %v, want none", retry)
+			if tt.wantRetry == nil {
+				if action.Route.RetryPolicy != nil {
+					t.Errorf("RetryPolicy = %v, want none", action.Route.RetryPolicy)
 				}
-				return
+			} else if !proto.Equal(action.Route.RetryPolicy, tt.wantRetry) {
+				t.Errorf("RetryPolicy = %v, want %v", action.Route.RetryPolicy, tt.wantRetry)
 			}
-			if retry == nil || retry.PerTryTimeout == nil {
-				t.Fatalf("RetryPolicy.PerTryTimeout missing, want %v", tt.wantPerTry)
-			}
-			if perTry := retry.PerTryTimeout.AsDuration(); perTry != tt.wantPerTry {
-				t.Errorf("PerTryTimeout = %v, want %v", perTry, tt.wantPerTry)
-			}
-			// The retry policy exists only to carry the per-try timeout.
-			if retry.RetryOn != "" || retry.NumRetries != nil {
-				t.Errorf("retry policy enables retries: %v", retry)
+			// Envoy NACKs a route action that breaks its field constraints.
+			if err := action.Route.ValidateAll(); err != nil {
+				t.Errorf("Envoy would reject the route action: %v", err)
 			}
 		})
 	}
