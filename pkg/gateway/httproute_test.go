@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
+	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -124,6 +126,12 @@ func makeRuleWithMatch(match gatewayv1.HTTPRouteMatch) gatewayv1.HTTPRouteRule {
 			},
 		},
 	}
+}
+
+func makeRuleWithTimeouts(timeouts *gatewayv1.HTTPRouteTimeouts) gatewayv1.HTTPRouteRule {
+	rule := makeRuleWithBackend("svc")
+	rule.Timeouts = timeouts
+	return rule
 }
 
 func redirectFilter() gatewayv1.HTTPRouteFilter {
@@ -344,6 +352,29 @@ func TestTranslateHTTPRouteToEnvoyRoutes(t *testing.T) {
 			wantResolvedRefsFalse: true,
 			wantPartiallyInvalid:  true,
 		},
+		// --- timeout validation ---
+		// Hypothetical like the unsupported path match type above: the CRD
+		// forbids negative durations.
+		{
+			name: "negative backendRequest timeout - fully invalid",
+			rules: []gatewayv1.HTTPRouteRule{
+				makeRuleWithTimeouts(&gatewayv1.HTTPRouteTimeouts{
+					BackendRequest: ptr.To(gatewayv1.Duration("-5s")),
+				}),
+			},
+			wantAcceptedFalse: true,
+		},
+		{
+			name: "negative backendRequest timeout on one of two rules - partially invalid",
+			rules: []gatewayv1.HTTPRouteRule{
+				makeRuleWithBackend("svc"),
+				makeRuleWithTimeouts(&gatewayv1.HTTPRouteTimeouts{
+					BackendRequest: ptr.To(gatewayv1.Duration("-5s")),
+				}),
+			},
+			wantRoutes:           1,
+			wantPartiallyInvalid: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -414,6 +445,80 @@ func TestTranslateHTTPRouteToEnvoyRoutes(t *testing.T) {
 				}
 			} else if partiallyInvalid != nil {
 				t.Errorf("unexpected PartiallyInvalid condition (status=%q)", partiallyInvalid.Status)
+			}
+		})
+	}
+}
+
+func TestTranslateHTTPRouteToEnvoyRoutes_backendRequestTimeout(t *testing.T) {
+	svc := makeService("default", "svc", 80)
+	svcLister := newMockServiceLister(svc)
+	noGrants := newFakeReferenceGrantLister(nil, nil)
+
+	tests := []struct {
+		name     string
+		timeouts *gatewayv1.HTTPRouteTimeouts
+		// wantPerTry zero means no retry policy on the route action at all.
+		wantPerTry time.Duration
+	}{
+		{
+			name: "no timeouts stanza",
+		},
+		{
+			name: "backendRequest unset",
+			timeouts: &gatewayv1.HTTPRouteTimeouts{
+				Request: ptr.To(gatewayv1.Duration("10s")),
+			},
+		},
+		{
+			name: "backendRequest sets the per-try timeout",
+			timeouts: &gatewayv1.HTTPRouteTimeouts{
+				BackendRequest: ptr.To(gatewayv1.Duration("250ms")),
+			},
+			wantPerTry: 250 * time.Millisecond,
+		},
+		{
+			name: "zero duration disables the timeout",
+			timeouts: &gatewayv1.HTTPRouteTimeouts{
+				BackendRequest: ptr.To(gatewayv1.Duration("0s")),
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			route := &gatewayv1.HTTPRoute{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-route", Namespace: "default", Generation: 1},
+				Spec: gatewayv1.HTTPRouteSpec{
+					Rules: []gatewayv1.HTTPRouteRule{makeRuleWithTimeouts(tt.timeouts)},
+				},
+			}
+
+			got := translateHTTPRouteToEnvoyRoutes(route, svcLister, noGrants)
+			if len(got.routes) != 1 {
+				t.Fatalf("got %d routes, want 1", len(got.routes))
+			}
+			action, ok := got.routes[0].Action.(*routev3.Route_Route)
+			if !ok {
+				t.Fatalf("route action is %T, want *routev3.Route_Route", got.routes[0].Action)
+			}
+
+			retry := action.Route.RetryPolicy
+			if tt.wantPerTry == 0 {
+				if retry != nil {
+					t.Fatalf("RetryPolicy = %v, want none", retry)
+				}
+				return
+			}
+			if retry == nil || retry.PerTryTimeout == nil {
+				t.Fatalf("RetryPolicy.PerTryTimeout missing, want %v", tt.wantPerTry)
+			}
+			if perTry := retry.PerTryTimeout.AsDuration(); perTry != tt.wantPerTry {
+				t.Errorf("PerTryTimeout = %v, want %v", perTry, tt.wantPerTry)
+			}
+			// The retry policy exists only to carry the per-try timeout.
+			if retry.RetryOn != "" || retry.NumRetries != nil {
+				t.Errorf("retry policy enables retries: %v", retry)
 			}
 		})
 	}
