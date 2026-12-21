@@ -86,6 +86,19 @@ func backendRequestTimeout(timeouts *gatewayv1.HTTPRouteTimeouts) (*durationpb.D
 	return durationpb.New(d), nil
 }
 
+// timeouts.request -> Envoy's route timeout (GEP-1742).
+func requestTimeout(timeouts *gatewayv1.HTTPRouteTimeouts) (*durationpb.Duration, error) {
+	if timeouts == nil || timeouts.Request == nil {
+		return nil, nil
+	}
+	d, err := time.ParseDuration(string(*timeouts.Request))
+	if err != nil || d < 0 {
+		return nil, fmt.Errorf("invalid timeouts.request %q", *timeouts.Request)
+	}
+	// Setting zero required to disable default Envoy timeout of 15s
+	return durationpb.New(d), nil
+}
+
 // translateHTTPRouteToEnvoyRoutes translates a full HTTPRoute into Envoy routes
 // and the extra resources those routes depend on.
 func translateHTTPRouteToEnvoyRoutes(
@@ -106,6 +119,12 @@ func translateHTTPRouteToEnvoyRoutes(
 		}
 
 		backendTimeout, err := backendRequestTimeout(rule.Timeouts)
+		if err != nil {
+			droppedRuleMessages = append(droppedRuleMessages,
+				fmt.Sprintf("rule[%d]: %s", ruleIndex, err.Error()))
+			continue
+		}
+		routeTimeout, err := requestTimeout(rule.Timeouts)
 		if err != nil {
 			droppedRuleMessages = append(droppedRuleMessages,
 				fmt.Sprintf("rule[%d]: %s", ruleIndex, err.Error()))
@@ -260,6 +279,7 @@ func translateHTTPRouteToEnvoyRoutes(
 					envoyRoute.Action = directResponse(500)
 				default:
 					result.backendRefs = append(result.backendRefs, validBackends...)
+					routeAction.Timeout = routeTimeout
 					if backendTimeout != nil {
 						// With no retry conditions configured the per-try
 						// timeout bounds the one and only upstream attempt.

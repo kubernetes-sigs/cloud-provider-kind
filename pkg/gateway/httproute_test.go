@@ -365,6 +365,15 @@ func TestTranslateHTTPRouteToEnvoyRoutes(t *testing.T) {
 			wantAcceptedFalse: true,
 		},
 		{
+			name: "negative request timeout - fully invalid",
+			rules: []gatewayv1.HTTPRouteRule{
+				makeRuleWithTimeouts(&gatewayv1.HTTPRouteTimeouts{
+					Request: ptr.To(gatewayv1.Duration("-5s")),
+				}),
+			},
+			wantAcceptedFalse: true,
+		},
+		{
 			name: "negative backendRequest timeout on one of two rules - partially invalid",
 			rules: []gatewayv1.HTTPRouteRule{
 				makeRuleWithBackend("svc"),
@@ -450,7 +459,7 @@ func TestTranslateHTTPRouteToEnvoyRoutes(t *testing.T) {
 	}
 }
 
-func TestTranslateHTTPRouteToEnvoyRoutes_backendRequestTimeout(t *testing.T) {
+func TestTranslateHTTPRouteToEnvoyRoutes_timeouts(t *testing.T) {
 	svc := makeService("default", "svc", 80)
 	svcLister := newMockServiceLister(svc)
 	noGrants := newFakeReferenceGrantLister(nil, nil)
@@ -458,6 +467,11 @@ func TestTranslateHTTPRouteToEnvoyRoutes_backendRequestTimeout(t *testing.T) {
 	tests := []struct {
 		name     string
 		timeouts *gatewayv1.HTTPRouteTimeouts
+		// wantTimeoutSet asserts RouteAction.Timeout holds wantTimeout; unset
+		// means Envoy's own default applies. The explicit zero is how the
+		// spec's "0s disables" overrides that default.
+		wantTimeoutSet bool
+		wantTimeout    time.Duration
 		// wantPerTry zero means no retry policy on the route action at all.
 		wantPerTry time.Duration
 	}{
@@ -465,10 +479,20 @@ func TestTranslateHTTPRouteToEnvoyRoutes_backendRequestTimeout(t *testing.T) {
 			name: "no timeouts stanza",
 		},
 		{
-			name: "backendRequest unset",
+			name: "request sets the route timeout",
 			timeouts: &gatewayv1.HTTPRouteTimeouts{
 				Request: ptr.To(gatewayv1.Duration("10s")),
 			},
+			wantTimeoutSet: true,
+			wantTimeout:    10 * time.Second,
+		},
+		{
+			name: "zero request duration disables Envoy's default route timeout",
+			timeouts: &gatewayv1.HTTPRouteTimeouts{
+				Request: ptr.To(gatewayv1.Duration("0s")),
+			},
+			wantTimeoutSet: true,
+			wantTimeout:    0,
 		},
 		{
 			name: "backendRequest sets the per-try timeout",
@@ -478,10 +502,20 @@ func TestTranslateHTTPRouteToEnvoyRoutes_backendRequestTimeout(t *testing.T) {
 			wantPerTry: 250 * time.Millisecond,
 		},
 		{
-			name: "zero duration disables the timeout",
+			name: "zero backendRequest duration disables the per-try timeout",
 			timeouts: &gatewayv1.HTTPRouteTimeouts{
 				BackendRequest: ptr.To(gatewayv1.Duration("0s")),
 			},
+		},
+		{
+			name: "request and backendRequest together",
+			timeouts: &gatewayv1.HTTPRouteTimeouts{
+				Request:        ptr.To(gatewayv1.Duration("10s")),
+				BackendRequest: ptr.To(gatewayv1.Duration("250ms")),
+			},
+			wantTimeoutSet: true,
+			wantTimeout:    10 * time.Second,
+			wantPerTry:     250 * time.Millisecond,
 		},
 	}
 
@@ -501,6 +535,18 @@ func TestTranslateHTTPRouteToEnvoyRoutes_backendRequestTimeout(t *testing.T) {
 			action, ok := got.routes[0].Action.(*routev3.Route_Route)
 			if !ok {
 				t.Fatalf("route action is %T, want *routev3.Route_Route", got.routes[0].Action)
+			}
+
+			timeout := action.Route.Timeout
+			if tt.wantTimeoutSet {
+				if timeout == nil {
+					t.Fatalf("RouteAction.Timeout unset, want %v", tt.wantTimeout)
+				}
+				if got := timeout.AsDuration(); got != tt.wantTimeout {
+					t.Errorf("RouteAction.Timeout = %v, want %v", got, tt.wantTimeout)
+				}
+			} else if timeout != nil {
+				t.Errorf("RouteAction.Timeout = %v, want unset", timeout.AsDuration())
 			}
 
 			retry := action.Route.RetryPolicy
