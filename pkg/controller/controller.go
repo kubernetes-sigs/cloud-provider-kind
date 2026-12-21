@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -45,6 +47,9 @@ type Controller struct {
 }
 
 type ccm struct {
+	// instance identifies the cluster incarnation the controllers were started
+	// for, see clusterInstance.
+	instance          string
 	factory           informers.SharedInformerFactory
 	serviceController *servicecontroller.Controller
 	nodeController    *nodecontroller.CloudNodeController
@@ -81,10 +86,29 @@ func (c *Controller) Run(ctx context.Context) {
 			logger := logger.WithValues("cluster", cluster)
 
 			logger.V(3).Info("Processing cluster")
-			_, ok := c.clusters[cluster]
-			if ok {
-				logger.V(3).Info("Cluster already exist")
+			controlPlaneIDs, err := container.ListByLabel(
+				fmt.Sprintf("%s=%s", constants.KindClusterLabelKey, cluster),
+				fmt.Sprintf("%s=%s", constants.KindRoleLabelKey, constants.KindControlPlaneRole),
+			)
+			if err != nil {
+				logger.Error(err, "Failed to list cluster control-plane nodes")
 				continue
+			}
+			instance, err := clusterInstance(controlPlaneIDs)
+			if err != nil {
+				logger.Error(err, "Failed to identify cluster")
+				continue
+			}
+			if existing, ok := c.clusters[cluster]; ok {
+				if existing.instance == instance {
+					logger.V(3).Info("Cluster already exist")
+					continue
+				}
+				// Assume cluster was recreated and will have a new self-signed CA so
+				// we need to recreate.
+				logger.Info("Cluster was recreated, restarting cloud controller")
+				existing.cancelFn()
+				delete(c.clusters, cluster)
 			}
 
 			restConfig, err := c.getRestConfig(ctx, cluster)
@@ -101,6 +125,7 @@ func (c *Controller) Run(ctx context.Context) {
 				continue
 			}
 			logger.Info("Starting cloud controller")
+			ccm.instance = instance
 			c.clusters[cluster] = ccm
 		}
 		// remove expired ones
@@ -119,6 +144,17 @@ func (c *Controller) Run(ctx context.Context) {
 		case <-time.After(30 * time.Second):
 		}
 	}
+}
+
+// clusterInstance identifies a cluster incarnation by the IDs of its
+// control-plane node containers.
+func clusterInstance(controlPlaneIDs []string) (string, error) {
+	if len(controlPlaneIDs) == 0 {
+		return "", fmt.Errorf("cluster has no control-plane node containers")
+	}
+	ids := slices.Clone(controlPlaneIDs)
+	slices.Sort(ids)
+	return strings.Join(ids, ","), nil
 }
 
 func (c *Controller) getKubeConfig(cluster string, internal bool) (*rest.Config, error) {
