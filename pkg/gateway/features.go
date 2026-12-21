@@ -44,6 +44,8 @@ var standardFeatureNames = []features.FeatureName{
 	features.SupportHTTPRouteParentRefPort,
 	features.SupportHTTPRouteQueryParamMatching,
 	features.SupportHTTPRouteRequestTimeout,
+	features.SupportHTTPRouteRetryCodes,
+	features.SupportHTTPRouteRetryConnectionError,
 }
 
 // experimentalFeatureNames are only advertised when the experimental CRDs are
