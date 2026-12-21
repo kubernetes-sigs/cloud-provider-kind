@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	matcherv3 "github.com/envoyproxy/go-control-plane/envoy/type/matcher/v3"
 	"google.golang.org/protobuf/types/known/anypb"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -66,6 +68,24 @@ type routeTranslationResult struct {
 	partiallyInvalid *metav1.Condition
 }
 
+// timeouts.backendRequest -> Envoy's per-try timeout (GEP-1742).
+func backendRequestTimeout(timeouts *gatewayv1.HTTPRouteTimeouts) (*durationpb.Duration, error) {
+	if timeouts == nil || timeouts.BackendRequest == nil {
+		return nil, nil
+	}
+	// GEP-2257 durations are a subset of Go's syntax (no negatives, among
+	// others), and the CRD validates the format, so this only guards against
+	// objects that bypassed validation.
+	d, err := time.ParseDuration(string(*timeouts.BackendRequest))
+	if err != nil || d < 0 {
+		return nil, fmt.Errorf("invalid timeouts.backendRequest %q", *timeouts.BackendRequest)
+	}
+	if d == 0 {
+		return nil, nil
+	}
+	return durationpb.New(d), nil
+}
+
 // translateHTTPRouteToEnvoyRoutes translates a full HTTPRoute into Envoy routes
 // and the extra resources those routes depend on.
 func translateHTTPRouteToEnvoyRoutes(
@@ -82,6 +102,13 @@ func translateHTTPRouteToEnvoyRoutes(
 		if unsupportedType, found := findUnsupportedFilter(rule.Filters); found {
 			droppedRuleMessages = append(droppedRuleMessages,
 				fmt.Sprintf("rule[%d] has unsupported filter type %q", ruleIndex, unsupportedType))
+			continue
+		}
+
+		backendTimeout, err := backendRequestTimeout(rule.Timeouts)
+		if err != nil {
+			droppedRuleMessages = append(droppedRuleMessages,
+				fmt.Sprintf("rule[%d]: %s", ruleIndex, err.Error()))
 			continue
 		}
 
@@ -233,6 +260,15 @@ func translateHTTPRouteToEnvoyRoutes(
 					envoyRoute.Action = directResponse(500)
 				default:
 					result.backendRefs = append(result.backendRefs, validBackends...)
+					if backendTimeout != nil {
+						// With no retry conditions configured the per-try
+						// timeout bounds the one and only upstream attempt.
+						// Envoy's overall route timeout (default 15s) still
+						// applies on top of it.
+						routeAction.RetryPolicy = &routev3.RetryPolicy{
+							PerTryTimeout: backendTimeout,
+						}
+					}
 					envoyRoute.Action = &routev3.Route_Route{
 						Route: routeAction,
 					}
