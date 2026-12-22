@@ -745,14 +745,14 @@ func (cb *xdsCallbacks) OnStreamOpen(ctx context.Context, id int64, typ string) 
 	klog.V(2).Infof("xDS stream %d opened for type %s", id, typ)
 	return nil
 }
-func (cb *xdsCallbacks) OnStreamClosed(id int64, node *corev3.Node) {
+func (cb *xdsCallbacks) OnStreamClosed(ctx context.Context, id int64, node *corev3.Node) {
 	nodeID := "unknown"
 	if node != nil {
 		nodeID = node.GetId()
 	}
 	klog.V(2).Infof("xDS stream %d closed for node %s", id, nodeID)
 }
-func (cb *xdsCallbacks) OnStreamRequest(id int64, req *discoveryv3.DiscoveryRequest) error {
+func (cb *xdsCallbacks) OnStreamRequest(ctx context.Context, id int64, req *discoveryv3.DiscoveryRequest) error {
 	klog.V(5).Infof("xDS stream %d received request for type %s from node %s", id, req.TypeUrl, req.Node.GetId())
 	return nil
 }
@@ -766,12 +766,12 @@ func (cb *xdsCallbacks) OnFetchRequest(ctx context.Context, req *discoveryv3.Dis
 func (cb *xdsCallbacks) OnFetchResponse(req *discoveryv3.DiscoveryRequest, resp *discoveryv3.DiscoveryResponse) {
 	klog.V(5).Infof("xDS fetch response sent for type %s to node %s", resp.TypeUrl, req.Node.GetId())
 }
-func (cb *xdsCallbacks) OnStreamDeltaRequest(id int64, req *discoveryv3.DeltaDiscoveryRequest) error {
+func (cb *xdsCallbacks) OnStreamDeltaRequest(ctx context.Context, id int64, req *discoveryv3.DeltaDiscoveryRequest) error {
 	return nil
 }
-func (cb *xdsCallbacks) OnStreamDeltaResponse(id int64, req *discoveryv3.DeltaDiscoveryRequest, resp *discoveryv3.DeltaDiscoveryResponse) {
+func (cb *xdsCallbacks) OnStreamDeltaResponse(ctx context.Context, id int64, req *discoveryv3.DeltaDiscoveryRequest, resp *discoveryv3.DeltaDiscoveryResponse) {
 }
-func (cb *xdsCallbacks) OnDeltaStreamClosed(int64, *corev3.Node) {}
+func (cb *xdsCallbacks) OnDeltaStreamClosed(context.Context, int64, *corev3.Node) {}
 func (cb *xdsCallbacks) OnDeltaStreamOpen(context.Context, int64, string) error {
 	return nil
 }
