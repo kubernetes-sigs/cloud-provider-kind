@@ -22,7 +22,7 @@ require (
 	k8s.io/controller-manager v0.37.4
 	k8s.io/klog/v2 v2.140.0
 	k8s.io/utils v0.0.0-20261023123148-ca04ba58ecab
-	sigs.k8s.io/gateway-api v1.7.0
+	sigs.k8s.io/gateway-api v1.7.1
 	sigs.k8s.io/kind v0.33.0
 )
 
