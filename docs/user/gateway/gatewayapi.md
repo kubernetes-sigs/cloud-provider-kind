@@ -11,6 +11,14 @@ using the flag `gateway-channel`:
 cloud-provider-kind --gateway-channel standard|experimental|disabled
 ```
 
+On startup the provider installs the Gateway API CRDs for the selected channel,
+together with the `ValidatingAdmissionPolicy` objects that ship with the bundle.
+These policies protect against CRD bundle downgrades and, on the experimental
+channel, reject `ExternalAuth` filters that list control headers in
+`allowedResponseHeaders`. They require Kubernetes 1.30 or newer; on older
+clusters they are skipped with a warning and only the CRDs are installed.
+Objects that already exist in the cluster are left untouched.
+
 ### HTTP external authorization (GEP-1494)
 
 The experimental channel adds the `ExternalAuth` HTTPRoute filter described in

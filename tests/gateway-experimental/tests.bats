@@ -128,6 +128,27 @@ wait_for_feature() {
     kubectl delete --ignore-not-found -f "$BATS_TEST_DIRNAME"/manifests/unresolvable_auth_backend.yaml
 }
 
+@test "the ValidatingAdmissionPolicy rejects control headers in allowedResponseHeaders" {
+    # cloud-provider-kind installs the policy and its binding together with the
+    # CRDs on startup, so wait for the binding before relying on it.
+    for i in {1..60}; do
+        kubectl get validatingadmissionpolicybinding external-auth-headers.gateway.networking.k8s.io >/dev/null 2>&1 && break
+        sleep 1
+    done
+    run kubectl get validatingadmissionpolicybinding external-auth-headers.gateway.networking.k8s.io
+    [ "$status" -eq 0 ]
+
+    run kubectl apply -f "$BATS_TEST_DIRNAME"/manifests/control_response_header.yaml
+    echo "$output"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"external-auth-headers.gateway.networking.k8s.io"* ]]
+    [[ "$output" == *"Transfer-Encoding"* ]]
+
+    # Admission rejection means the object was never stored.
+    run kubectl get httproute control-response-header
+    [ "$status" -ne 0 ]
+}
+
 @test "GatewayClass advertises the GEP-1494 features on the experimental channel" {
     wait_for_feature HTTPRouteExternalAuth
     wait_for_feature HTTPRouteExternalAuthHTTP
