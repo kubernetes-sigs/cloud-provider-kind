@@ -15,6 +15,7 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	corev1listers "k8s.io/client-go/listers/core/v1"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
@@ -69,44 +70,8 @@ type routeTranslationResult struct {
 	partiallyInvalid *metav1.Condition
 }
 
-// timeouts.backendRequest -> Envoy's per-try timeout (GEP-1742).
-func backendRequestTimeout(timeouts *gatewayv1.HTTPRouteTimeouts) (*durationpb.Duration, error) {
-	if timeouts == nil {
-		return nil, nil
-	}
-	d, err := parseDuration("timeouts.backendRequest", timeouts.BackendRequest)
-	if err != nil || d == nil || *d == 0 {
-		return nil, err
-	}
-	return durationpb.New(*d), nil
-}
-
-// timeouts.request -> Envoy's route timeout (GEP-1742).
-func requestTimeout(timeouts *gatewayv1.HTTPRouteTimeouts) (*durationpb.Duration, error) {
-	if timeouts == nil {
-		return nil, nil
-	}
-	d, err := parseDuration("timeouts.request", timeouts.Request)
-	if err != nil || d == nil {
-		return nil, err
-	}
-	// Setting zero required to disable default Envoy timeout of 15s
-	return durationpb.New(*d), nil
-}
-
-// retryBackoff translates a rule's retry.backoff into the base interval of
-// Envoy's jittered exponential backoff (GEP-1731). Envoy rejects a zero base
-// interval, so a nil return, for an unset backoff or 0s alike, keeps Envoy's
-// default base interval (25ms) rather than retrying at once.
-func retryBackoff(retry *gatewayv1.HTTPRouteRetry) (*durationpb.Duration, error) {
-	d, err := parseDuration("retry.backoff", retry.Backoff)
-	if err != nil || d == nil || *d == 0 {
-		return nil, err
-	}
-	return durationpb.New(*d), nil
-}
-
-func parseDuration(field string, value *gatewayv1.Duration) (*time.Duration, error) {
+// envoyDuration converts a Gateway API duration into an Envoy duration.
+func envoyDuration(field string, value *gatewayv1.Duration) (*durationpb.Duration, error) {
 	if value == nil {
 		return nil, nil
 	}
@@ -114,7 +79,15 @@ func parseDuration(field string, value *gatewayv1.Duration) (*time.Duration, err
 	if err != nil || d < 0 {
 		return nil, fmt.Errorf("invalid %s %q", field, *value)
 	}
-	return &d, nil
+	return durationpb.New(d), nil
+}
+
+// zeroToNil drops a 0s duration so that Envoy falls back to its default.
+func zeroToNil(d *durationpb.Duration) *durationpb.Duration {
+	if d != nil && d.AsDuration() == 0 {
+		return nil
+	}
+	return d
 }
 
 // Sub L7 events that should be retried, see GEP 1731. Note that reset
@@ -125,40 +98,42 @@ var retryOnConnectionError = []string{"connect-failure", "reset-before-request",
 // retryPolicy builds the Envoy retry policy of a rule. Envoy carries the
 // backendRequest timeout as the per-try timeout of that policy.
 func retryPolicy(timeouts *gatewayv1.HTTPRouteTimeouts, retry *gatewayv1.HTTPRouteRetry) (*routev3.RetryPolicy, error) {
-	perTry, err := backendRequestTimeout(timeouts)
-	if err != nil {
-		return nil, err
+	policy := &routev3.RetryPolicy{}
+	if timeouts != nil {
+		perTry, err := envoyDuration("timeouts.backendRequest", timeouts.BackendRequest)
+		if err != nil {
+			return nil, err
+		}
+		policy.PerTryTimeout = zeroToNil(perTry)
 	}
-	policy := &routev3.RetryPolicy{PerTryTimeout: perTry}
 
 	if retry != nil {
-		attempts := 1
-		if retry.Attempts != nil {
-			attempts = *retry.Attempts
-		}
+		attempts := ptr.Deref(retry.Attempts, 1)
 		if attempts < 0 {
 			return nil, fmt.Errorf("invalid retry.attempts %d", attempts)
 		}
 
-		conditions := slices.Clone(retryOnConnectionError)
-		var codes []uint32
-		for _, code := range retry.Codes {
-			if code < 400 || code > 599 {
-				return nil, fmt.Errorf("invalid retry.codes value %d", code)
-			}
-			codes = append(codes, uint32(code))
-		}
-		if len(codes) > 0 {
-			conditions = append(conditions, "retriable-status-codes")
-		}
-
-		backoff, err := retryBackoff(retry)
-		if err != nil {
-			return nil, err
-		}
-
 		// An explicit zero disables retries.
 		if attempts > 0 {
+			conditions := slices.Clone(retryOnConnectionError)
+			var codes []uint32
+			for _, code := range retry.Codes {
+				if code < 400 || code > 599 {
+					return nil, fmt.Errorf("invalid retry.codes value %d", code)
+				}
+				codes = append(codes, uint32(code))
+			}
+			if len(codes) > 0 {
+				conditions = append(conditions, "retriable-status-codes")
+			}
+
+			backoff, err := envoyDuration("retry.backoff", retry.Backoff)
+			if err != nil {
+				return nil, err
+			}
+			// backoff 0s keeps Envoy's default (25ms) so we need nil.
+			backoff = zeroToNil(backoff)
+
 			policy.RetryOn = strings.Join(conditions, ",")
 			policy.NumRetries = wrapperspb.UInt32(uint32(attempts))
 			policy.RetriableStatusCodes = codes
@@ -199,11 +174,16 @@ func translateHTTPRouteToEnvoyRoutes(
 				fmt.Sprintf("rule[%d]: %s", ruleIndex, err.Error()))
 			continue
 		}
-		routeTimeout, err := requestTimeout(rule.Timeouts)
-		if err != nil {
-			droppedRuleMessages = append(droppedRuleMessages,
-				fmt.Sprintf("rule[%d]: %s", ruleIndex, err.Error()))
-			continue
+		var routeTimeout *durationpb.Duration
+		if rule.Timeouts != nil {
+			// timeouts.request -> Envoy's route timeout (GEP-1742). 0s is kept
+			// as it is what disables Envoy's default 15s timeout.
+			routeTimeout, err = envoyDuration("timeouts.request", rule.Timeouts.Request)
+			if err != nil {
+				droppedRuleMessages = append(droppedRuleMessages,
+					fmt.Sprintf("rule[%d]: %s", ruleIndex, err.Error()))
+				continue
+			}
 		}
 
 		var redirectAction *routev3.RedirectAction
