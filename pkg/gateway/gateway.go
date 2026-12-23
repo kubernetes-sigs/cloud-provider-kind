@@ -19,7 +19,6 @@ import (
 	hcm "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	envoyproxytypes "github.com/envoyproxy/go-control-plane/pkg/cache/types"
-	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
 	resourcev3 "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
 	"google.golang.org/protobuf/types/known/durationpb"
 
@@ -772,15 +771,9 @@ func (c *Controller) deleteGatewayResources(ctx context.Context, name, namespace
 		resourcev3.ClusterType:  {},
 		resourcev3.EndpointType: {},
 	}
-	version, err := computeResourcesHash(emptyResources)
-	if err != nil {
-		return fmt.Errorf("failed to compute snapshot version for deleted gateway %s: %w", name, err)
-	}
-	snapshot, err := cachev3.NewSnapshot(version, emptyResources)
-	if err != nil {
-		return fmt.Errorf("failed to create empty snapshot for deleted gateway %s: %w", name, err)
-	}
-	if err := c.xdscache.SetSnapshot(ctx, containerName, snapshot); err != nil {
+	// In case of delete failure, deprogram Envoy so its next sync push the
+	// configuration again.
+	if _, err := c.applyXDSConfig(ctx, containerName, namespace+"/"+name, emptyResources); err != nil {
 		return fmt.Errorf("failed to set empty snapshot for deleted gateway %s: %w", name, err)
 	}
 

@@ -940,3 +940,55 @@ func Test_applyXDSConfig_restartedEnvoyOnNewStream(t *testing.T) {
 		t.Fatalf("a restarted Envoy holding nothing must make the config pending, got err=%v pending=%v", err, pending)
 	}
 }
+
+func Test_applyXDSConfig_emptyPushThenRecreate(t *testing.T) {
+	c := newTestXDSController(t)
+	envoy := openEnvoyStream(c, "node-1")
+	ctx := context.Background()
+	resources := testResources()
+	version := mustHash(t, resources)
+
+	if _, err := c.applyXDSConfig(ctx, "node-1", "default/gw", resources); err != nil {
+		t.Fatalf("unexpected apply error: %v", err)
+	}
+	envoy.ackAll(version)
+	drainQueue(c)
+
+	// The gateway is deleted: deleteGatewayResources pushes the empty
+	// configuration, but the container delete fails, so the node is not
+	// forgotten.
+	emptyResources := map[resourcev3.Type][]envoyproxytypes.Resource{
+		resourcev3.ListenerType: {},
+		resourcev3.RouteType:    {},
+		resourcev3.ClusterType:  {},
+		resourcev3.EndpointType: {},
+	}
+	emptyVersion := mustHash(t, emptyResources)
+	if _, err := c.applyXDSConfig(ctx, "node-1", "default/gw", emptyResources); err != nil {
+		t.Fatalf("unexpected apply error for the empty configuration: %v", err)
+	}
+	envoy.ack(resourcev3.ClusterType, emptyVersion)
+	envoy.ack(resourcev3.ListenerType, emptyVersion)
+	drainQueue(c)
+
+	// The gateway is recreated with the same spec while the old container
+	// still runs: the configuration must be pushed again.
+	pending, err := c.applyXDSConfig(ctx, "node-1", "default/gw", resources)
+	if err != nil || !pending {
+		t.Fatalf("the recreated gateway must wait for Envoy, got err=%v pending=%v", err, pending)
+	}
+	snapshot, err := c.xdscache.GetSnapshot("node-1")
+	if err != nil {
+		t.Fatalf("no snapshot for the node: %v", err)
+	}
+	if got := snapshot.GetVersion(resourcev3.ListenerType); got != version {
+		t.Fatalf("the cache still holds version %q, want the configuration %q pushed again", got, version)
+	}
+
+	envoy.ackAll(version)
+	drainQueue(c)
+	pending, err = c.applyXDSConfig(ctx, "node-1", "default/gw", resources)
+	if err != nil || pending {
+		t.Fatalf("config should be programmed once Envoy ACKs it again, got err=%v pending=%v", err, pending)
+	}
+}
