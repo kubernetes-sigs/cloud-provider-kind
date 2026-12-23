@@ -764,7 +764,7 @@ type xdsNodeState struct {
 	gatewayKey string
 	version    string
 	required   sets.Set[string]
-	acked      map[string]string
+	held       map[string]string
 	// nackErrs is keyed by type URL: several types can reject the same
 	// version, and the sotw cache resends a NACKed snapshot indefinitely, so
 	// a single slot would report a change on every alternation and requeue
@@ -773,42 +773,42 @@ type xdsNodeState struct {
 }
 
 func newXDSNodeState() *xdsNodeState {
-	return &xdsNodeState{acked: make(map[string]string), nackErrs: make(map[string]error)}
+	return &xdsNodeState{held: make(map[string]string), nackErrs: make(map[string]error)}
 }
 
-// recordAck records the version Envoy reports holding for one type URL,
-// returning true when the report completes the required ACK set for the
-// current version.
-func (s *xdsNodeState) recordAck(typeURL string, versionInfo string) bool {
-	wasAcked := s.fullyAcked()
-	s.acked[typeURL] = versionInfo
-	return !wasAcked && s.fullyAcked()
+// recordHeld records the version Envoy reports holding for one type URL,
+// returning true when the report completes the required set for the current
+// version.
+func (s *xdsNodeState) recordHeld(typeURL string, versionInfo string) bool {
+	wasHeld := s.holdsCurrent()
+	s.held[typeURL] = versionInfo
+	return !wasHeld && s.holdsCurrent()
 }
 
 // newVersion transitions the state to a new version about to be pushed and
-// prunes and returns ACK entries associated with the previous version.
+// prunes and returns the held entries of other versions.
 func (s *xdsNodeState) newVersion(version string, required sets.Set[string]) map[string]string {
 	s.version = version
 	s.required = required
 	clear(s.nackErrs)
 	pruned := make(map[string]string)
-	for t, v := range s.acked {
+	for t, v := range s.held {
 		if v != s.version {
 			pruned[t] = v
-			delete(s.acked, t)
+			delete(s.held, t)
 		}
 	}
 	return pruned
 }
 
-// reinstateAcks restores pruned ACK entries after a failed push
-// so its earlier reports count again; without them a revert to a
-// version Envoy kept would never get a response from the cache and the
-// gateway would stay pending. Entries recorded since the prune are kept.
-func (s *xdsNodeState) reinstateAcks(prunedAcks map[string]string) {
-	for t, v := range prunedAcks {
-		if _, ok := s.acked[t]; !ok {
-			s.acked[t] = v
+// reinstateHeld restores pruned held entries after a failed push so its
+// earlier reports count again; without them a revert to a version Envoy kept
+// would never get a response from the cache and the gateway would stay
+// pending.
+func (s *xdsNodeState) reinstateHeld(pruned map[string]string) {
+	for t, v := range pruned {
+		if _, ok := s.held[t]; !ok {
+			s.held[t] = v
 		}
 	}
 }
@@ -848,14 +848,14 @@ func (s *xdsNodeState) nackError() error {
 	return errors.New(strings.Join(messages, "; "))
 }
 
-// fullyAcked reports whether Envoy has acknowledged the pushed version for
-// every required type URL.
-func (s *xdsNodeState) fullyAcked() bool {
+// holdsCurrent reports whether Envoy holds the current version for every
+// required type URL.
+func (s *xdsNodeState) holdsCurrent() bool {
 	if s.version == "" {
 		return false
 	}
 	for t := range s.required {
-		if s.acked[t] != s.version {
+		if s.held[t] != s.version {
 			return false
 		}
 	}
@@ -927,9 +927,9 @@ func (c *Controller) applyXDSConfig(ctx context.Context, nodeID, gatewayKey stri
 	}
 	state.gatewayKey = gatewayKey
 	push := state.version != version
-	var prunedAcks map[string]string
+	var pruned map[string]string
 	if push {
-		prunedAcks = state.newVersion(version, requiredACKTypes(resources))
+		pruned = state.newVersion(version, requiredACKTypes(resources))
 	}
 	c.xdsStateMu.Unlock()
 
@@ -937,7 +937,7 @@ func (c *Controller) applyXDSConfig(ctx context.Context, nodeID, gatewayKey stri
 		if err := c.UpdateXDSServer(ctx, nodeID, version, resources); err != nil {
 			c.xdsStateMu.Lock()
 			state.version = "" // force a re-push on the next sync
-			state.reinstateAcks(prunedAcks)
+			state.reinstateHeld(pruned)
 			c.xdsStateMu.Unlock()
 			return false, err
 		}
@@ -948,34 +948,62 @@ func (c *Controller) applyXDSConfig(ctx context.Context, nodeID, gatewayKey stri
 	if err := state.nackError(); err != nil {
 		return false, err
 	}
-	return !state.fullyAcked(), nil
+	return !state.holdsCurrent(), nil
 }
 
-func requestSuccess(req *discoveryv3.DiscoveryRequest) (bool, string) {
-	if req.ErrorDetail != nil {
-		message := req.ErrorDetail.GetMessage()
-		if message == "" {
-			message = "unknown error"
+// xdsVerdict is what a request from Envoy says about the current version.
+type xdsVerdict int
+
+const (
+	// noVerdict: the request says nothing about the current version.
+	noVerdict xdsVerdict = iota
+	acceptsCurrent
+	rejectsCurrent
+)
+
+// interpret Envoy's DiscoveryRequest to determine its verdict or returning
+// noVerdict if the version is not current.
+func (s *xdsNodeState) verdict(req *discoveryv3.DiscoveryRequest, lastResponse *xdsResponse) xdsVerdict {
+	switch {
+	case s.version == "":
+		// No push is in effect, so there is nothing to judge.
+		return noVerdict
+	case req.ErrorDetail == nil:
+		// An ACK, or an initial request, names the version Envoy accepted.
+		if req.VersionInfo == s.version {
+			return acceptsCurrent
 		}
-		return true, message
+		return noVerdict
+	case lastResponse != nil && lastResponse.nonce == req.ResponseNonce && lastResponse.version == s.version:
+		// A NACK rejects the response its nonce names. Its version_info
+		// cannot tell which one: it names what Envoy still holds, and with
+		// xDS subscriptions Envoy can hold the current version for a subset
+		// of a type's resources (e.g. the first listener's route) and then
+		// reject the response that adds the rest.
+		return rejectsCurrent
+	default:
+		// A NACK of an earlier response, e.g. of a since-reverted push.
+		return noVerdict
 	}
-	return false, ""
+}
+
+// nackReason returns Envoy's explanation of a NACK.
+func nackReason(req *discoveryv3.DiscoveryRequest) string {
+	if message := req.ErrorDetail.GetMessage(); message != "" {
+		return message
+	}
+	return "unknown error"
 }
 
 // handleXDSRequest processes a DiscoveryRequest from Envoy: an initial
-// request, an ACK or a NACK. The request's version_info names the last
-// version Envoy accepted for the type — on a NACK too, where it is NOT the
-// rejected version — and its response_nonce names the response it answers.
-// lastResponse is the latest response sent on the request's stream for its
-// type, as the callbacks track it; haveResponse is false when none was sent.
-func (c *Controller) handleXDSRequest(req *discoveryv3.DiscoveryRequest, lastResponse xdsResponse, haveResponse bool) {
+// request, an ACK or a NACK. It records the version Envoy reports holding,
+// then the request's verdict on the current version.
+func (c *Controller) handleXDSRequest(req *discoveryv3.DiscoveryRequest, lastResponse *xdsResponse) {
 	nodeID := req.Node.GetId()
 	if nodeID == "" {
 		return
 	}
 	typeURL := req.TypeUrl
-	versionInfo := req.VersionInfo
-	rejected, reason := requestSuccess(req)
 
 	c.xdsStateMu.Lock()
 	state, ok := c.xdsState[nodeID]
@@ -986,37 +1014,27 @@ func (c *Controller) handleXDSRequest(req *discoveryv3.DiscoveryRequest, lastRes
 		c.xdsState[nodeID] = state
 	}
 	gatewayKey := state.gatewayKey
-	changed := false
-	// A NACK rejects the current configuration only when it answers the latest
-	// response sent for the current version. Its version_info cannot tell: it
-	// names the last version Envoy accepted for the type, and with xDS
-	// subscriptions Envoy can accept the current version for a subset of a
-	// type's resources (e.g. the first listener's route) and then reject the
-	// response that adds the rest, reporting version_info equal to the current
-	// version. Conversely a late NACK of a since-reverted push reports
-	// version_info equal to the current version while rejecting config that is
-	// no longer served.
-	rejectsCurrent := rejected && state.version != "" &&
-		haveResponse && lastResponse.nonce == req.ResponseNonce && lastResponse.version == state.version
-	if rejectsCurrent {
-		nackErr := fmt.Errorf("Envoy rejected the configuration (type %s): %s", typeURL, reason) // nolint:staticcheck
-		changed = state.updateNackError(typeURL, nackErr)
-		if changed {
+
+	changed := state.recordHeld(typeURL, req.VersionInfo)
+	if changed {
+		klog.V(2).Infof("xDS node %s holds configuration version %s for every required type", nodeID, req.VersionInfo)
+	}
+	switch state.verdict(req, lastResponse) {
+	case acceptsCurrent:
+		// Only an ACK clears a rejection: with several resources of a type,
+		// Envoy can hold the current version for some while rejecting the rest.
+		if state.clearNackError(typeURL) {
+			changed = true
+		}
+	case rejectsCurrent:
+		nackErr := fmt.Errorf("Envoy rejected the configuration (type %s): %s", typeURL, nackReason(req)) // nolint:staticcheck
+		if state.updateNackError(typeURL, nackErr) {
+			changed = true
 			klog.Warningf("xDS NACK from node %s: %v", nodeID, nackErr)
 		}
-		state.recordAck(typeURL, versionInfo)
-	} else {
-		if rejected {
-			klog.V(2).Infof("xDS node %s rejected a superseded configuration (type %s) and holds version %q: %s", nodeID, typeURL, versionInfo, reason)
-		}
-		if state.recordAck(typeURL, versionInfo) {
-			changed = true
-			klog.V(2).Infof("xDS node %s acknowledged configuration version %s", nodeID, versionInfo)
-		}
-		// This type confirms the current version, so an earlier complaint from
-		// it is obsolete.
-		if state.version != "" && versionInfo == state.version && state.clearNackError(typeURL) {
-			changed = true
+	case noVerdict:
+		if req.ErrorDetail != nil {
+			klog.V(2).Infof("xDS node %s rejected a superseded configuration (type %s) and holds version %q: %s", nodeID, typeURL, req.VersionInfo, nackReason(req))
 		}
 	}
 	c.xdsStateMu.Unlock()
@@ -1038,16 +1056,30 @@ var _ serverv3.Callbacks = &xdsCallbacks{}
 // xdsCallbacks receives the sotw server's stream events. It owns the
 // per-stream state: the latest response sent for each stream and type URL,
 // so that a request's response_nonce can be correlated with the response it
-// answers. Node-level ACK/NACK state stays with the controller.
+// answers, and the newest stream of each node and type URL, so that requests
+// from a superseded stream are ignored. Node-level ACK/NACK state stays with
+// the controller.
 type xdsCallbacks struct {
 	ctrl *Controller
 
 	mu        sync.Mutex
-	responses map[xdsResponseKey]xdsResponse
+	responses map[xdsResponseKey]*xdsResponse
+	newest    map[xdsSubscriptionKey]int64
 }
 
 func newXDSCallbacks(ctrl *Controller) *xdsCallbacks {
-	return &xdsCallbacks{ctrl: ctrl, responses: make(map[xdsResponseKey]xdsResponse)}
+	return &xdsCallbacks{
+		ctrl:      ctrl,
+		responses: make(map[xdsResponseKey]*xdsResponse),
+		newest:    make(map[xdsSubscriptionKey]int64),
+	}
+}
+
+// xdsSubscriptionKey identifies a node's subscription to a type URL, which
+// one stream at a time serves.
+type xdsSubscriptionKey struct {
+	nodeID  string
+	typeURL string
 }
 
 // xdsResponseKey identifies the stream and type URL a DiscoveryResponse was
@@ -1071,25 +1103,49 @@ type xdsResponse struct {
 func (cb *xdsCallbacks) recordResponse(streamID int64, resp *discoveryv3.DiscoveryResponse) {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
-	cb.responses[xdsResponseKey{streamID: streamID, typeURL: resp.TypeUrl}] = xdsResponse{version: resp.VersionInfo, nonce: resp.Nonce}
+	cb.responses[xdsResponseKey{streamID: streamID, typeURL: resp.TypeUrl}] = &xdsResponse{version: resp.VersionInfo, nonce: resp.Nonce}
 }
 
-// lastResponse returns the latest response sent on a stream for a type URL.
-func (cb *xdsCallbacks) lastResponse(streamID int64, typeURL string) (xdsResponse, bool) {
+// lastResponse returns the latest response sent on a stream for a type URL,
+// nil when none was. Responses are replaced, never modified, so the caller
+// can read it without the lock.
+func (cb *xdsCallbacks) lastResponse(streamID int64, typeURL string) *xdsResponse {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
-	response, ok := cb.responses[xdsResponseKey{streamID: streamID, typeURL: typeURL}]
-	return response, ok
+	return cb.responses[xdsResponseKey{streamID: streamID, typeURL: typeURL}]
 }
 
-// forgetStream drops the response tracking for a closed stream. Stream IDs
-// are never reused, so the entries could only leak.
+// superseded reports whether a newer stream serves the node's subscription to
+// the type URL, recording the stream as the newest otherwise. On one stream
+// Envoy's reports arrive in order, but a request still in flight on the old
+// stream when Envoy reconnects, or from an old container sharing the node ID
+// while it is replaced, can arrive after the new stream's reports and would
+// overwrite them with what Envoy held before. The sotw server numbers streams
+// in increasing order.
+func (cb *xdsCallbacks) superseded(streamID int64, nodeID, typeURL string) bool {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	key := xdsSubscriptionKey{nodeID: nodeID, typeURL: typeURL}
+	if cb.newest[key] > streamID {
+		return true
+	}
+	cb.newest[key] = streamID
+	return false
+}
+
+// forgetStream drops the tracking for a closed stream. Stream IDs are never
+// reused, so the entries could only leak.
 func (cb *xdsCallbacks) forgetStream(streamID int64) {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
 	for key := range cb.responses {
 		if key.streamID == streamID {
 			delete(cb.responses, key)
+		}
+	}
+	for key, id := range cb.newest {
+		if id == streamID {
+			delete(cb.newest, key)
 		}
 	}
 }
@@ -1108,8 +1164,11 @@ func (cb *xdsCallbacks) OnStreamClosed(ctx context.Context, id int64, node *core
 }
 func (cb *xdsCallbacks) OnStreamRequest(ctx context.Context, id int64, req *discoveryv3.DiscoveryRequest) error {
 	klog.V(5).Infof("xDS stream %d received request for type %s from node %s", id, req.TypeUrl, req.Node.GetId())
-	lastResponse, haveResponse := cb.lastResponse(id, req.TypeUrl)
-	cb.ctrl.handleXDSRequest(req, lastResponse, haveResponse)
+	if cb.superseded(id, req.Node.GetId(), req.TypeUrl) {
+		klog.V(2).Infof("xDS stream %d of node %s was superseded for type %s, ignoring its request", id, req.Node.GetId(), req.TypeUrl)
+		return nil
+	}
+	cb.ctrl.handleXDSRequest(req, cb.lastResponse(id, req.TypeUrl))
 	return nil
 }
 func (cb *xdsCallbacks) OnStreamResponse(ctx context.Context, id int64, req *discoveryv3.DiscoveryRequest, resp *discoveryv3.DiscoveryResponse) {

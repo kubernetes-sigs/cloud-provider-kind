@@ -196,6 +196,12 @@ func (s *envoyStream) nack(typeURL, sentVersion, heldVersion, nonce, message str
 	s.request(typeURL, heldVersion, nonce, message)
 }
 
+// reconnect opens a newer stream for the same node on the same callbacks, as
+// when Envoy reconnects to the server.
+func (s *envoyStream) reconnect() *envoyStream {
+	return &envoyStream{cb: s.cb, id: nextStreamID.Add(1), nodeID: s.nodeID}
+}
+
 // close reports the stream closed, as the server does when Envoy disconnects.
 func (s *envoyStream) close() {
 	s.cb.OnStreamClosed(context.Background(), s.id, &corev3.Node{Id: s.nodeID})
@@ -777,18 +783,153 @@ func Test_applyXDSConfig_nackBeforeFirstSync(t *testing.T) {
 	}
 }
 
-func Test_streamCloseDropsResponseTracking(t *testing.T) {
+func Test_streamCloseDropsTracking(t *testing.T) {
 	// Stream IDs are never reused, so the tracking entries of a closed stream
 	// can only leak; the close callback must drop them.
 	c := newTestXDSController(t)
 	envoy := openEnvoyStream(c, "node-1")
 
 	envoy.respond(resourcev3.RouteType, "v1", "rds-1")
+	envoy.ack(resourcev3.RouteType, "v1")
 	envoy.close()
 
 	envoy.cb.mu.Lock()
 	defer envoy.cb.mu.Unlock()
 	if len(envoy.cb.responses) != 0 {
 		t.Errorf("closing the stream should drop its response tracking, got %v", envoy.cb.responses)
+	}
+	if len(envoy.cb.newest) != 0 {
+		t.Errorf("closing the stream should drop its subscriptions, got %v", envoy.cb.newest)
+	}
+}
+
+func Test_applyXDSConfig_staleNACKKeepsRejection(t *testing.T) {
+	// A Gateway with two listeners: Envoy holds the current version for the
+	// first route and rejects the second. A stale NACK, whose version_info
+	// also names the current version, must not clear the live rejection: no
+	// NACK shows that the type is clean.
+	c := newTestXDSController(t)
+	envoy := openEnvoyStream(c, "node-1")
+	ctx := context.Background()
+	resources := testResources()
+	resources[resourcev3.RouteType] = []envoyproxytypes.Resource{
+		&routev3.RouteConfiguration{Name: "route-80"},
+		&routev3.RouteConfiguration{Name: "route-8080"},
+	}
+	version := mustHash(t, resources)
+
+	if _, err := c.applyXDSConfig(ctx, "node-1", "default/gw", resources); err != nil {
+		t.Fatalf("unexpected apply error: %v", err)
+	}
+	envoy.respond(resourcev3.RouteType, version, "rds-1")
+	envoy.ackAll(version)
+	envoy.nack(resourcev3.RouteType, version, version, "rds-2", "bad route-8080")
+	drainQueue(c)
+
+	// A NACK answering the superseded response arrives late.
+	envoy.request(resourcev3.RouteType, version, "rds-1", "bad route-8080")
+	if keys := drainQueue(c); len(keys) != 0 {
+		t.Errorf("a stale NACK should not requeue the gateway, got %v", keys)
+	}
+	_, err := c.applyXDSConfig(ctx, "node-1", "default/gw", resources)
+	if err == nil || !strings.Contains(err.Error(), "bad route-8080") {
+		t.Fatalf("a stale NACK must not clear the live rejection, got err=%v", err)
+	}
+}
+
+func Test_applyXDSConfig_supersededStream(t *testing.T) {
+	// Envoy reconnects and confirms the current version on the new stream.
+	// A request still in flight on the old stream, reporting what Envoy held
+	// before, must not overwrite that confirmation: the cache does not
+	// respond to a node already holding the current version, so nothing would
+	// ever correct the record and the gateway would stay pending.
+	tests := []struct {
+		name       string
+		errMessage string
+	}{
+		{name: "delayed ACK"},
+		{name: "delayed NACK", errMessage: "bad regex"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newTestXDSController(t)
+			old := openEnvoyStream(c, "node-1")
+			ctx := context.Background()
+			resources := testResources()
+			version := mustHash(t, resources)
+
+			if _, err := c.applyXDSConfig(ctx, "node-1", "default/gw", resources); err != nil {
+				t.Fatalf("unexpected apply error: %v", err)
+			}
+			old.respond(resourcev3.RouteType, version, "rds-old")
+			current := old.reconnect()
+			current.ackAll(version)
+			drainQueue(c)
+
+			old.request(resourcev3.RouteType, "", "rds-old", tt.errMessage)
+			if keys := drainQueue(c); len(keys) != 0 {
+				t.Errorf("a request from a superseded stream should not requeue the gateway, got %v", keys)
+			}
+			pending, err := c.applyXDSConfig(ctx, "node-1", "default/gw", resources)
+			if err != nil || pending {
+				t.Fatalf("a superseded stream must not undo the confirmation, got err=%v pending=%v", err, pending)
+			}
+		})
+	}
+}
+
+func Test_applyXDSConfig_reconnectKeepsRejection(t *testing.T) {
+	// Envoy rejected the current version and keeps the previous one. When it
+	// reconnects, its initial request reports the previous version; that is
+	// no verdict on the current version, so the rejection stands until Envoy
+	// answers the resent configuration.
+	c := newTestXDSController(t)
+	envoy := openEnvoyStream(c, "node-1")
+	ctx := context.Background()
+	previous := testResources()
+	previousVersion := mustHash(t, previous)
+	current := testResources()
+	current[resourcev3.RouteType] = []envoyproxytypes.Resource{&routev3.RouteConfiguration{Name: "route-81"}}
+	currentVersion := mustHash(t, current)
+
+	if _, err := c.applyXDSConfig(ctx, "node-1", "default/gw", previous); err != nil {
+		t.Fatalf("unexpected apply error: %v", err)
+	}
+	envoy.ackAll(previousVersion)
+	if _, err := c.applyXDSConfig(ctx, "node-1", "default/gw", current); err != nil {
+		t.Fatalf("unexpected apply error: %v", err)
+	}
+	envoy.nack(resourcev3.RouteType, currentVersion, previousVersion, "rds-1", "bad regex")
+	drainQueue(c)
+
+	envoy.reconnect().ack(resourcev3.RouteType, previousVersion)
+	if keys := drainQueue(c); len(keys) != 0 {
+		t.Errorf("a reconnect reporting the previous version should not requeue the gateway, got %v", keys)
+	}
+	_, err := c.applyXDSConfig(ctx, "node-1", "default/gw", current)
+	if err == nil || !strings.Contains(err.Error(), "bad regex") {
+		t.Fatalf("a reconnect must not clear the rejection of the current version, got err=%v", err)
+	}
+}
+
+func Test_applyXDSConfig_restartedEnvoyOnNewStream(t *testing.T) {
+	// A restarted Envoy holds nothing and says so on its new stream; unlike a
+	// report from a superseded stream, that one counts.
+	c := newTestXDSController(t)
+	envoy := openEnvoyStream(c, "node-1")
+	ctx := context.Background()
+	resources := testResources()
+	version := mustHash(t, resources)
+
+	if _, err := c.applyXDSConfig(ctx, "node-1", "default/gw", resources); err != nil {
+		t.Fatalf("unexpected apply error: %v", err)
+	}
+	envoy.ackAll(version)
+	drainQueue(c)
+
+	envoy.reconnect().ack(resourcev3.RouteType, "")
+	pending, err := c.applyXDSConfig(ctx, "node-1", "default/gw", resources)
+	if err != nil || !pending {
+		t.Fatalf("a restarted Envoy holding nothing must make the config pending, got err=%v pending=%v", err, pending)
 	}
 }
