@@ -559,7 +559,7 @@ func Test_applyXDSConfig_ackBeforeFirstSync(t *testing.T) {
 	}
 }
 
-func Test_forgetXDSState(t *testing.T) {
+func Test_forgetXDSNode(t *testing.T) {
 	c := newTestXDSController(t)
 	envoy := openEnvoyStream(c, "node-1")
 	ctx := context.Background()
@@ -569,12 +569,19 @@ func Test_forgetXDSState(t *testing.T) {
 	if _, err := c.applyXDSConfig(ctx, "node-1", "default/gw", resources); err != nil {
 		t.Fatalf("unexpected apply error: %v", err)
 	}
-	c.forgetXDSState("node-1")
+	c.forgetXDSNode("node-1")
+
+	// A new Envoy for the node must not be served the old version before the
+	// next sync makes it current again.
+	if snapshot, err := c.xdscache.GetSnapshot("node-1"); err == nil {
+		t.Errorf("forgetting the node should drop its snapshot, still serving version %s",
+			snapshot.GetVersion(resourcev3.ClusterType))
+	}
 
 	// Requests for a forgotten node must not requeue the deleted gateway.
 	envoy.ack(resourcev3.RouteType, version)
 	if keys := drainQueue(c); len(keys) != 0 {
-		t.Errorf("requests after forgetXDSState should not requeue, got %v", keys)
+		t.Errorf("requests after forgetXDSNode should not requeue, got %v", keys)
 	}
 }
 
@@ -596,7 +603,7 @@ func Test_applyXDSConfig_containerRecreate(t *testing.T) {
 
 	// The container is recreated (ensureGatewayContainer runs before
 	// applyXDSConfig in the same sync).
-	c.forgetXDSState("node-1")
+	c.forgetXDSNode("node-1")
 	pending, err := c.applyXDSConfig(ctx, "node-1", "default/gw", resources)
 	if err != nil || !pending {
 		t.Fatalf("after a container recreate the config must be pending again, got err=%v pending=%v", err, pending)

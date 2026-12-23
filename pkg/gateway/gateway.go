@@ -787,11 +787,8 @@ func (c *Controller) deleteGatewayResources(ctx context.Context, name, namespace
 		return fmt.Errorf("failed to delete container for gateway %s: %v", name, err)
 	}
 
-	// Drop the node from the snapshot cache now that no Envoy consumes it.
-	c.xdscache.ClearSnapshot(containerName)
-
-	// Stop tracking Envoy's responses for this gateway.
-	c.forgetXDSState(containerName)
+	// No Envoy consumes the node any more.
+	c.forgetXDSNode(containerName)
 
 	klog.Infof("Successfully cleared resources for deleted Gateway: %s", name)
 	return nil

@@ -1044,8 +1044,13 @@ func (c *Controller) handleXDSRequest(req *discoveryv3.DiscoveryRequest, lastRes
 	}
 }
 
-// forgetXDSState drops the ACK/NACK tracking state for a deleted gateway.
-func (c *Controller) forgetXDSState(nodeID string) {
+// forgetXDSNode clears the snapshot and the ACK/NACK tracking state of a node,
+// for a deleted gateway or before its container is recreated.
+//
+// Clearing the snapshot also drops the cache's open watches of the node, so
+// this must run while no Envoy of the node is connected.
+func (c *Controller) forgetXDSNode(nodeID string) {
+	c.xdscache.ClearSnapshot(nodeID)
 	c.xdsStateMu.Lock()
 	defer c.xdsStateMu.Unlock()
 	delete(c.xdsState, nodeID)
