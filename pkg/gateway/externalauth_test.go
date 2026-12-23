@@ -437,9 +437,9 @@ func TestTranslateHTTPRouteWithControlResponseHeader(t *testing.T) {
 	if len(got.routes) != 1 {
 		t.Fatalf("got %d routes, want 1", len(got.routes))
 	}
-	direct, ok := got.routes[0].Action.(*routev3.Route_DirectResponse)
+	direct, ok := got.routes[0].route.Action.(*routev3.Route_DirectResponse)
 	if !ok {
-		t.Fatalf("expected the request to fail closed, got %T", got.routes[0].Action)
+		t.Fatalf("expected the request to fail closed, got %T", got.routes[0].route.Action)
 	}
 	if direct.DirectResponse.Status != 500 {
 		t.Errorf("got status %d, want 500", direct.DirectResponse.Status)
