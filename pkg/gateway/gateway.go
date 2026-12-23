@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"time"
+	"unicode/utf8"
 
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -882,6 +883,24 @@ func setAcceptedCondition(newGw *gatewayv1.Gateway) {
 	}
 }
 
+// maxConditionMessageLength is the Kubernetes limit on Condition.Message; a
+// longer message fails the whole status update.
+const maxConditionMessageLength = 32768
+
+// truncateConditionMessage cuts a message that may embed outside text, such as
+// Envoy's reasons for rejecting a configuration, to fit in a status condition.
+func truncateConditionMessage(message string) string {
+	if len(message) <= maxConditionMessageLength {
+		return message
+	}
+	const ellipsis = "..."
+	cut := maxConditionMessageLength - len(ellipsis)
+	for cut > 0 && !utf8.RuneStart(message[cut]) {
+		cut--
+	}
+	return message[:cut] + ellipsis
+}
+
 // setProgrammedCondition sets the Programmed condition for the Gateway.
 // Accepted is expected to already be set on newGw by the time this is called.
 func setProgrammedCondition(newGw *gatewayv1.Gateway, xdsErr error, xdsPending bool) {
@@ -901,7 +920,7 @@ func setProgrammedCondition(newGw *gatewayv1.Gateway, xdsErr error, xdsPending b
 			Type:               string(gatewayv1.GatewayConditionProgrammed),
 			Status:             metav1.ConditionFalse,
 			Reason:             "ReconciliationError",
-			Message:            fmt.Sprintf("Failed to program envoy config: %s", xdsErr.Error()),
+			Message:            truncateConditionMessage(fmt.Sprintf("Failed to program envoy config: %s", xdsErr.Error())),
 			ObservedGeneration: newGw.Generation,
 		})
 	case xdsPending:

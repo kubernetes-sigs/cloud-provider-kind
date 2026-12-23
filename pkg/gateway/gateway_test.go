@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	envoyproxytypes "github.com/envoyproxy/go-control-plane/pkg/cache/types"
@@ -378,6 +379,14 @@ func Test_setProgrammedCondition(t *testing.T) {
 			wantInMsg:  "bad regex",
 		},
 		{
+			name:       "an oversized rejection is cut to fit a condition",
+			accepted:   metav1.ConditionTrue,
+			xdsErr:     errors.New("bad regex " + strings.Repeat("x", maxConditionMessageLength)),
+			wantStatus: metav1.ConditionFalse,
+			wantReason: "ReconciliationError",
+			wantInMsg:  "bad regex",
+		},
+		{
 			name:       "pending while Envoy has not answered",
 			accepted:   metav1.ConditionTrue,
 			xdsPending: true,
@@ -409,6 +418,33 @@ func Test_setProgrammedCondition(t *testing.T) {
 			if cond.ObservedGeneration != 3 {
 				t.Errorf("observedGeneration %d, want 3", cond.ObservedGeneration)
 			}
+			if len(cond.Message) > maxConditionMessageLength {
+				t.Errorf("message length %d exceeds the condition limit %d", len(cond.Message), maxConditionMessageLength)
+			}
 		})
+	}
+}
+
+func Test_truncateConditionMessage(t *testing.T) {
+	short := "Envoy rejected the configuration"
+	if got := truncateConditionMessage(short); got != short {
+		t.Errorf("a message within the limit must be kept, got %q", got)
+	}
+	exact := strings.Repeat("x", maxConditionMessageLength)
+	if got := truncateConditionMessage(exact); got != exact {
+		t.Errorf("a message of exactly the limit must be kept, got length %d", len(got))
+	}
+
+	// Two-byte characters, so that the cut point falls inside one.
+	long := strings.Repeat("é", maxConditionMessageLength)
+	got := truncateConditionMessage(long)
+	if len(got) > maxConditionMessageLength {
+		t.Errorf("truncated length %d exceeds the limit %d", len(got), maxConditionMessageLength)
+	}
+	if !utf8.ValidString(got) {
+		t.Error("truncation split a UTF-8 sequence")
+	}
+	if !strings.HasSuffix(got, "...") {
+		t.Errorf("truncation should be marked, got suffix %q", got[len(got)-8:])
 	}
 }

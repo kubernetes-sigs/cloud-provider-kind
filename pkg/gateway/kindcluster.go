@@ -259,12 +259,20 @@ func (c *Controller) ensureGatewayContainer(ctx context.Context, gw *gatewayv1.G
 }
 
 // deleteGatewayContainer removes the container and the tunnels to it, a new
-// container publishes different host ports.
+// container publishes different host ports. A container that does not exist,
+// such as one never created for a Gateway that was not accepted, counts as
+// removed.
 func (c *Controller) deleteGatewayContainer(containerName string) error {
 	if c.tunnelManager != nil {
 		if err := c.tunnelManager.RemoveTunnels(containerName); err != nil {
 			klog.Errorf("failed to remove tunnels for gateway container %s: %v", containerName, err)
 		}
 	}
-	return container.Delete(containerName)
+	// Some runtimes fail to force-remove a container that does not exist.
+	// Exist is only consulted after a failure because it also reports false
+	// when the runtime itself fails.
+	if err := container.Delete(containerName); err != nil && container.Exist(containerName) {
+		return err
+	}
+	return nil
 }
