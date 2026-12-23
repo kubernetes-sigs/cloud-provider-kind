@@ -17,6 +17,7 @@ limitations under the License.
 package gateway
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -227,13 +228,60 @@ func TestBuildExtAuthzConfigGRPC(t *testing.T) {
 }
 
 func TestBuildExtAuthzConfigDefaultResponseHeaders(t *testing.T) {
-	got, err := buildExtAuthzConfig(httpExternalAuth("", "authz", 9000), "cluster", "authz:9000")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	withEmptyList := httpExternalAuth("", "authz", 9000)
+	withEmptyList.HTTPAuthConfig = &gatewayv1.HTTPAuthConfig{AllowedResponseHeaders: []string{}}
+
+	for name, extAuth := range map[string]*gatewayv1.HTTPExternalAuthFilter{
+		"no http config":               httpExternalAuth("", "authz", 9000),
+		"empty allowedResponseHeaders": withEmptyList,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := buildExtAuthzConfig(extAuth, "cluster", "authz:9000")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if err := got.Validate(); err != nil {
+				t.Fatalf("generated ext_authz config is invalid: %v", err)
+			}
+			// Gateway API v1.7.1 (GHSA-mgfg-vvp2-32xf): an empty list copies
+			// nothing from the authorization response. Envoy does that when
+			// allowed_upstream_headers is unset.
+			patterns := got.GetHttpService().GetAuthorizationResponse().GetAllowedUpstreamHeaders().GetPatterns()
+			if len(patterns) != 0 {
+				t.Errorf("an empty allowedResponseHeaders must not copy any header, got %v", patterns)
+			}
+		})
 	}
-	patterns := got.GetHttpService().GetAuthorizationResponse().GetAllowedUpstreamHeaders().GetPatterns()
-	if len(patterns) != 1 || patterns[0].GetSafeRegex().GetRegex() != ".*" {
-		t.Errorf("an empty allowedResponseHeaders must copy every header, got %v", patterns)
+}
+
+func TestBuildExtAuthzConfigRejectsControlResponseHeaders(t *testing.T) {
+	for _, header := range []string{
+		// Some examples
+		"Content-Length",
+		"Proxy-Connection",
+		"Expect",
+		"Host",
+		"Authority",
+		"Proxy-Authenticate",
+		"Proxy-Authorization",
+	} {
+		t.Run(header, func(t *testing.T) {
+			extAuth := httpExternalAuth("", "authz", 9000)
+			extAuth.HTTPAuthConfig = &gatewayv1.HTTPAuthConfig{
+				AllowedResponseHeaders: []string{"X-User", header},
+			}
+			_, err := buildExtAuthzConfig(extAuth, "cluster", "authz:9000")
+			var controllerErr *ControllerError
+			if !errors.As(err, &controllerErr) {
+				t.Fatalf("expected a ControllerError for control header %q, got %v", header, err)
+			}
+			if controllerErr.Reason != string(gatewayv1.RouteReasonUnsupportedValue) {
+				t.Errorf("got reason %q, want %q", controllerErr.Reason, gatewayv1.RouteReasonUnsupportedValue)
+			}
+			if !strings.Contains(controllerErr.Message, header) {
+				t.Errorf("message %q does not name the offending header %q", controllerErr.Message, header)
+			}
+		})
 	}
 }
 
@@ -350,6 +398,41 @@ func TestTranslateHTTPRouteWithExternalAuthInvalidPort(t *testing.T) {
 	}
 	if got.partiallyInvalid != nil {
 		t.Errorf("a single invalid ExternalAuth rule must not set PartiallyInvalid, got %v", got.partiallyInvalid.Message)
+	}
+	if len(got.routes) != 1 {
+		t.Fatalf("got %d routes, want 1", len(got.routes))
+	}
+	direct, ok := got.routes[0].Action.(*routev3.Route_DirectResponse)
+	if !ok {
+		t.Fatalf("expected the request to fail closed, got %T", got.routes[0].Action)
+	}
+	if direct.DirectResponse.Status != 500 {
+		t.Errorf("got status %d, want 500", direct.DirectResponse.Status)
+	}
+}
+
+func TestTranslateHTTPRouteWithControlResponseHeader(t *testing.T) {
+	svcLister := newMockServiceLister(makeService("default", "svc", 80), makeService("default", "authz", 9000))
+	noGrants := newFakeReferenceGrantLister(nil, nil)
+
+	extAuth := httpExternalAuth("", "authz", 9000)
+	extAuth.HTTPAuthConfig = &gatewayv1.HTTPAuthConfig{AllowedResponseHeaders: []string{"Transfer-Encoding"}}
+	route := &gatewayv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "route", Generation: 1},
+		Spec: gatewayv1.HTTPRouteSpec{
+			Rules: []gatewayv1.HTTPRouteRule{makeRuleWithFilters(externalAuthFilter(extAuth))},
+		},
+	}
+
+	got := translateHTTPRouteToEnvoyRoutes(route, svcLister, noGrants)
+	if got.resolvedRefsFailure == nil {
+		t.Fatal("expected ResolvedRefs=False when allowedResponseHeaders lists a control header")
+	}
+	if got.resolvedRefsFailure.Reason != string(gatewayv1.RouteReasonUnsupportedValue) {
+		t.Errorf("got reason %q, want %q", got.resolvedRefsFailure.Reason, gatewayv1.RouteReasonUnsupportedValue)
+	}
+	if len(got.externalAuth) != 0 {
+		t.Errorf("a rejected ExternalAuth configuration must not be programmed, got %d filters", len(got.externalAuth))
 	}
 	if len(got.routes) != 1 {
 		t.Fatalf("got %d routes, want 1", len(got.routes))

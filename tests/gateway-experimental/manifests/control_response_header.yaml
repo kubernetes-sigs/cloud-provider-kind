@@ -1,0 +1,26 @@
+# An ExternalAuth filter that lists a control header in allowedResponseHeaders.
+# The ValidatingAdmissionPolicy shipped with the Gateway API experimental bundle
+# (GHSA-mgfg-vvp2-32xf) must reject this at admission, so the route never
+# reaches the controller. No Gateway is needed for that.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: control-response-header
+spec:
+  parentRefs:
+  - name: does-not-exist
+  rules:
+  - filters:
+    - type: ExternalAuth
+      externalAuth:
+        protocol: HTTP
+        backendRef:
+          name: does-not-exist
+          port: 8080
+        http:
+          allowedResponseHeaders:
+          - X-User-Id
+          - Transfer-Encoding
+    backendRefs:
+    - name: does-not-exist
+      port: 8080

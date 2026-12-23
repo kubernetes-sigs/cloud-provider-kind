@@ -49,10 +49,11 @@ var standardFeatureNames = []features.FeatureName{
 // GEP-1494 (HTTP Auth) is still experimental, so the feature names are not yet
 // published as constants by sigs.k8s.io/gateway-api/pkg/features.
 var experimentalFeatureNames = []features.FeatureName{
-	"HTTPRouteExternalAuth",
-	"HTTPRouteExternalAuthForwardBody",
+	features.SupportHTTPRouteExternalAuth,
+	features.SupportHTTPRouteExternalAuthForwardBody,
+	features.SupportHTTPRouteExternalAuthHTTP,
+	// Not yet defined by the released Gateway API feature set.
 	"HTTPRouteExternalAuthGRPC",
-	"HTTPRouteExternalAuthHTTP",
 }
 
 // supportedFeatures is the sorted list of Gateway API features that

@@ -19,6 +19,7 @@ package gateway
 import (
 	"crypto/sha256"
 	"fmt"
+	"strings"
 	"time"
 
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
@@ -174,7 +175,7 @@ func buildExtAuthzConfig(extAuth *gatewayv1.HTTPExternalAuthFilter, clusterName,
 		// Reject responses from the authorization server that try to inject
 		// malformed headers into the request.
 		ValidateMutations: true,
-		// GEP-1494 lets an authorization server copy every response header into
+		// GEP-1494 lets an authorization server copy response headers into
 		// the upstream request. The defaults of HeaderMutationRules keep that
 		// from rewriting Host, the :-prefixed routing headers and x-envoy-*.
 		DecoderHeaderMutationRules: &mutationrulesv3.HeaderMutationRules{},
@@ -209,12 +210,14 @@ func buildExtAuthzConfig(extAuth *gatewayv1.HTTPExternalAuthFilter, clusterName,
 			if len(extAuth.HTTPAuthConfig.AllowedRequestHeaders) > 0 {
 				extAuthz.AllowedHeaders = exactStringMatchers(extAuth.HTTPAuthConfig.AllowedRequestHeaders)
 			}
-			httpService.AuthorizationResponse = &extauthzv3.AuthorizationResponse{
-				AllowedUpstreamHeaders: responseHeaderMatchers(extAuth.HTTPAuthConfig.AllowedResponseHeaders),
+			if err := validateAllowedResponseHeaders(extAuth.HTTPAuthConfig.AllowedResponseHeaders); err != nil {
+				return nil, err
 			}
-		} else {
-			httpService.AuthorizationResponse = &extauthzv3.AuthorizationResponse{
-				AllowedUpstreamHeaders: responseHeaderMatchers(nil),
+			// Copy nothing by default
+			if len(extAuth.HTTPAuthConfig.AllowedResponseHeaders) > 0 {
+				httpService.AuthorizationResponse = &extauthzv3.AuthorizationResponse{
+					AllowedUpstreamHeaders: exactStringMatchers(extAuth.HTTPAuthConfig.AllowedResponseHeaders),
+				}
 			}
 		}
 		extAuthz.Services = &extauthzv3.ExtAuthz_HttpService{HttpService: httpService}
@@ -249,23 +252,39 @@ func exactStringMatchers(names []string) *matcherv3.ListStringMatcher {
 	return list
 }
 
-// responseHeaderMatchers builds the matcher for headers copied from the
-// authorization response into the request sent upstream. An empty list means
-// "copy everything" as required by GEP-1494; the filter's header mutation rules
-// keep Host and the other routing headers out of reach.
-func responseHeaderMatchers(names []string) *matcherv3.ListStringMatcher {
-	if len(names) == 0 {
-		return &matcherv3.ListStringMatcher{
-			Patterns: []*matcherv3.StringMatcher{{
-				MatchPattern: &matcherv3.StringMatcher_SafeRegex{
-					SafeRegex: &matcherv3.RegexMatcher{
-						Regex: ".*",
-					},
-				},
-			}},
+// controlResponseHeaders are the headers that Gateway API forbids in
+// externalAuth.http.allowedResponseHeaders so as to keep the authorization
+// server from reframing the request.
+var controlResponseHeaders = map[string]struct{}{
+	"content-length":      {},
+	"transfer-encoding":   {},
+	"te":                  {},
+	"connection":          {},
+	"keep-alive":          {},
+	"upgrade":             {},
+	"proxy-connection":    {},
+	"trailer":             {},
+	"http2-settings":      {},
+	"expect":              {},
+	"host":                {},
+	"authority":           {},
+	":authority":          {},
+	"proxy-authenticate":  {},
+	"proxy-authorization": {},
+}
+
+// validateAllowedResponseHeaders rejects an allowedResponseHeaders list that
+// names a control header.
+func validateAllowedResponseHeaders(names []string) error {
+	for _, name := range names {
+		if _, forbidden := controlResponseHeaders[strings.ToLower(name)]; forbidden {
+			return &ControllerError{
+				Reason:  string(gatewayv1.RouteReasonUnsupportedValue),
+				Message: fmt.Sprintf("externalAuth.http.allowedResponseHeaders must not contain the control header %q", name),
+			}
 		}
 	}
-	return exactStringMatchers(names)
+	return nil
 }
 
 // buildExternalAuthFilter renders the Envoy HTTP filter for an ExternalAuth
