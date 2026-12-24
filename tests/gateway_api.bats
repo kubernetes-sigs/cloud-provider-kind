@@ -205,6 +205,99 @@ EOF
     kubectl delete gateway test-gw-accepted --ignore-not-found
 }
 
+
+apply_nack_gateway() {
+    kubectl apply -f - <<'EOF'
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: test-gw-nack
+spec:
+  gatewayClassName: cloud-provider-kind
+  listeners:
+  - name: http
+    port: 80
+    protocol: HTTP
+    allowedRoutes:
+      namespaces:
+        from: Same
+EOF
+}
+
+apply_nack_route() {
+    local match_type="$1" match_value="$2"
+    kubectl apply -f - <<EOF
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: test-route-nack
+spec:
+  parentRefs:
+  - name: test-gw-nack
+  rules:
+  - matches:
+    - path:
+        type: $match_type
+        value: "$match_value"
+    backendRefs:
+    - name: some-svc
+      port: 80
+EOF
+}
+
+@test "Gateway Programmed condition follows Envoy NACKs through route updates and gateway re-creation" {
+    kubectl delete gateway test-gw-nack --ignore-not-found
+    kubectl delete httproute test-route-nack --ignore-not-found
+
+    apply_nack_gateway
+    apply_nack_route RegularExpression "[invalid"
+
+    wait_for_gateway_condition test-gw-nack Programmed False 60
+
+    run kubectl get gateway test-gw-nack \
+        -o 'jsonpath={.status.conditions[?(@.type=="Accepted")].status}'
+    [ "$output" = "True" ]
+
+    run kubectl get gateway test-gw-nack \
+        -o 'jsonpath={.status.conditions[?(@.type=="Programmed")].message}'
+    echo "$output"
+    [[ "$output" == *"Envoy rejected the configuration"* ]]
+
+    # Fixing the route must clear the NACK error and let Programmed converge
+    # to True — and stay there once in-flight xDS round-trips have drained.
+    apply_nack_route PathPrefix "/valid"
+    wait_for_gateway_condition test-gw-nack Programmed True 120
+
+    sleep 3
+    run kubectl get gateway test-gw-nack \
+        -o 'jsonpath={.status.conditions[?(@.type=="Programmed")].status}'
+    [ "$output" = "True" ]
+
+    apply_nack_route RegularExpression "[invalid-again"
+    wait_for_gateway_condition test-gw-nack Programmed False 60
+
+    run kubectl get gateway test-gw-nack \
+        -o 'jsonpath={.status.conditions[?(@.type=="Programmed")].message}'
+    echo "$output"
+    [[ "$output" == *"Envoy rejected the configuration"* ]]
+
+    # Delete the gateway while it is NACKed.
+    kubectl delete httproute test-route-nack
+    kubectl delete gateway test-gw-nack
+
+    apply_nack_gateway
+    apply_nack_route PathPrefix "/different"
+
+    wait_for_gateway_condition test-gw-nack Programmed True 120
+
+    run kubectl get gateway test-gw-nack \
+        -o 'jsonpath={.status.conditions[?(@.type=="Accepted")].status}'
+    [ "$output" = "True" ]
+
+    kubectl delete httproute test-route-nack --ignore-not-found
+    kubectl delete gateway test-gw-nack --ignore-not-found
+}
+
 @test "Gateway routes HTTP traffic to pod" {
     wait_no_pods app=MyApp
     # Apply the Gateway and HTTPRoute manifests

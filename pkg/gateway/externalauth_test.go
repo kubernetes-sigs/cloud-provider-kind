@@ -359,9 +359,9 @@ func TestTranslateHTTPRouteWithExternalAuth(t *testing.T) {
 	if _, ok := got.externalAuth[wantName]; !ok {
 		t.Fatalf("translation did not return the resources for filter %q, got %v", wantName, got.externalAuth)
 	}
-	perFilter, ok := got.routes[0].TypedPerFilterConfig[wantName]
+	perFilter, ok := got.routes[0].route.TypedPerFilterConfig[wantName]
 	if !ok {
-		t.Fatalf("route is missing the per-filter config for %q, got %v", wantName, got.routes[0].TypedPerFilterConfig)
+		t.Fatalf("route is missing the per-filter config for %q, got %v", wantName, got.routes[0].route.TypedPerFilterConfig)
 	}
 	perRoute := &extauthzv3.ExtAuthzPerRoute{}
 	if err := perFilter.UnmarshalTo(perRoute); err != nil {
@@ -373,8 +373,8 @@ func TestTranslateHTTPRouteWithExternalAuth(t *testing.T) {
 	if perRoute.GetCheckSettings() == nil {
 		t.Error("per-route config must enable the filter through check_settings")
 	}
-	if _, ok := got.routes[0].Action.(*routev3.Route_Route); !ok {
-		t.Errorf("expected a forwarding action, got %T", got.routes[0].Action)
+	if _, ok := got.routes[0].route.Action.(*routev3.Route_Route); !ok {
+		t.Errorf("expected a forwarding action, got %T", got.routes[0].route.Action)
 	}
 }
 
@@ -402,9 +402,9 @@ func TestTranslateHTTPRouteWithExternalAuthInvalidPort(t *testing.T) {
 	if len(got.routes) != 1 {
 		t.Fatalf("got %d routes, want 1", len(got.routes))
 	}
-	direct, ok := got.routes[0].Action.(*routev3.Route_DirectResponse)
+	direct, ok := got.routes[0].route.Action.(*routev3.Route_DirectResponse)
 	if !ok {
-		t.Fatalf("expected the request to fail closed, got %T", got.routes[0].Action)
+		t.Fatalf("expected the request to fail closed, got %T", got.routes[0].route.Action)
 	}
 	if direct.DirectResponse.Status != 500 {
 		t.Errorf("got status %d, want 500", direct.DirectResponse.Status)
@@ -437,9 +437,9 @@ func TestTranslateHTTPRouteWithControlResponseHeader(t *testing.T) {
 	if len(got.routes) != 1 {
 		t.Fatalf("got %d routes, want 1", len(got.routes))
 	}
-	direct, ok := got.routes[0].Action.(*routev3.Route_DirectResponse)
+	direct, ok := got.routes[0].route.Action.(*routev3.Route_DirectResponse)
 	if !ok {
-		t.Fatalf("expected the request to fail closed, got %T", got.routes[0].Action)
+		t.Fatalf("expected the request to fail closed, got %T", got.routes[0].route.Action)
 	}
 	if direct.DirectResponse.Status != 500 {
 		t.Errorf("got status %d, want 500", direct.DirectResponse.Status)
@@ -497,11 +497,11 @@ func TestTranslateHTTPRouteWithMixedExternalAuthValidity(t *testing.T) {
 	if len(got.routes) != 2 {
 		t.Fatalf("got %d routes, want 2", len(got.routes))
 	}
-	if _, ok := got.routes[0].Action.(*routev3.Route_Route); !ok {
-		t.Errorf("the valid rule must still forward, got %T", got.routes[0].Action)
+	if _, ok := got.routes[0].route.Action.(*routev3.Route_Route); !ok {
+		t.Errorf("the valid rule must still forward, got %T", got.routes[0].route.Action)
 	}
-	if _, ok := got.routes[1].Action.(*routev3.Route_DirectResponse); !ok {
-		t.Errorf("the invalid rule must fail closed, got %T", got.routes[1].Action)
+	if _, ok := got.routes[1].route.Action.(*routev3.Route_DirectResponse); !ok {
+		t.Errorf("the invalid rule must fail closed, got %T", got.routes[1].route.Action)
 	}
 }
 
@@ -526,14 +526,14 @@ func TestTranslateHTTPRouteWithUnresolvableExternalAuth(t *testing.T) {
 	if len(got.routes) != 1 {
 		t.Fatalf("got %d routes, want 1", len(got.routes))
 	}
-	direct, ok := got.routes[0].Action.(*routev3.Route_DirectResponse)
+	direct, ok := got.routes[0].route.Action.(*routev3.Route_DirectResponse)
 	if !ok {
-		t.Fatalf("expected the request to fail closed, got %T", got.routes[0].Action)
+		t.Fatalf("expected the request to fail closed, got %T", got.routes[0].route.Action)
 	}
 	if direct.DirectResponse.Status != 500 {
 		t.Errorf("got status %d, want 500", direct.DirectResponse.Status)
 	}
-	if len(got.routes[0].TypedPerFilterConfig) != 0 {
+	if len(got.routes[0].route.TypedPerFilterConfig) != 0 {
 		t.Error("no per-filter config may reference a filter that was not installed")
 	}
 	if len(got.externalAuth) != 0 {
@@ -716,7 +716,7 @@ func TestExternalAuthRoutesOnlyReferenceReturnedFilters(t *testing.T) {
 	for _, route := range routes {
 		got := translateHTTPRouteToEnvoyRoutes(route, svcLister, grants)
 		for _, envoyRoute := range got.routes {
-			for name := range envoyRoute.TypedPerFilterConfig {
+			for name := range envoyRoute.route.TypedPerFilterConfig {
 				if _, ok := got.externalAuth[name]; !ok {
 					t.Errorf("route %s/%s references filter %q which was not returned", route.Namespace, route.Name, name)
 				}
@@ -725,8 +725,8 @@ func TestExternalAuthRoutesOnlyReferenceReturnedFilters(t *testing.T) {
 	}
 
 	chained := translateHTTPRouteToEnvoyRoutes(routes[5], svcLister, grants)
-	if len(chained.routes[0].TypedPerFilterConfig) != 2 {
-		t.Errorf("got %d enabled filters for the chained rule, want 2", len(chained.routes[0].TypedPerFilterConfig))
+	if len(chained.routes[0].route.TypedPerFilterConfig) != 2 {
+		t.Errorf("got %d enabled filters for the chained rule, want 2", len(chained.routes[0].route.TypedPerFilterConfig))
 	}
 	if len(chained.externalAuth) != 2 {
 		t.Errorf("got %d returned filters for the chained rule, want 2", len(chained.externalAuth))
@@ -759,15 +759,15 @@ func TestUnresolvableExternalAuthShadowsLowerPrecedenceRules(t *testing.T) {
 	if len(got.routes) != 2 {
 		t.Fatalf("got %d routes, want 2: the broken rule must still claim its matches", len(got.routes))
 	}
-	if got.routes[0].Match.GetPathSeparatedPrefix() != "/secure" {
-		t.Errorf("first route does not match /secure: %v", got.routes[0].Match)
+	if got.routes[0].route.Match.GetPathSeparatedPrefix() != "/secure" {
+		t.Errorf("first route does not match /secure: %v", got.routes[0].route.Match)
 	}
-	if _, ok := got.routes[0].Action.(*routev3.Route_DirectResponse); !ok {
-		t.Errorf("the unauthorized rule must answer directly, got %T", got.routes[0].Action)
+	if _, ok := got.routes[0].route.Action.(*routev3.Route_DirectResponse); !ok {
+		t.Errorf("the unauthorized rule must answer directly, got %T", got.routes[0].route.Action)
 	}
 	// The healthy rule is untouched.
-	if _, ok := got.routes[1].Action.(*routev3.Route_Route); !ok {
-		t.Errorf("the healthy rule must still forward, got %T", got.routes[1].Action)
+	if _, ok := got.routes[1].route.Action.(*routev3.Route_Route); !ok {
+		t.Errorf("the healthy rule must still forward, got %T", got.routes[1].route.Action)
 	}
 }
 
@@ -801,13 +801,13 @@ func TestExternalAuthAcrossMultipleRules(t *testing.T) {
 		t.Fatalf("got %d routes, want 3", len(got.routes))
 	}
 	for i, want := range []int{1, 1, 0} {
-		if len(got.routes[i].TypedPerFilterConfig) != want {
-			t.Errorf("route %d enables %d filters, want %d", i, len(got.routes[i].TypedPerFilterConfig), want)
+		if len(got.routes[i].route.TypedPerFilterConfig) != want {
+			t.Errorf("route %d enables %d filters, want %d", i, len(got.routes[i].route.TypedPerFilterConfig), want)
 		}
 	}
 	// Each rule must enable only its own authorization server.
-	for name := range got.routes[0].TypedPerFilterConfig {
-		if _, ok := got.routes[1].TypedPerFilterConfig[name]; ok {
+	for name := range got.routes[0].route.TypedPerFilterConfig {
+		if _, ok := got.routes[1].route.TypedPerFilterConfig[name]; ok {
 			t.Errorf("filter %q leaked from rule 0 into rule 1", name)
 		}
 	}

@@ -17,15 +17,23 @@ limitations under the License.
 package gateway
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sort"
-	"sync/atomic"
+	"strings"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/keepalive"
+	"google.golang.org/protobuf/proto"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	clusterv3service "github.com/envoyproxy/go-control-plane/envoy/service/cluster/v3"
@@ -44,6 +52,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	corev1informers "k8s.io/client-go/informers/core/v1"
 	"k8s.io/client-go/kubernetes"
@@ -121,7 +130,8 @@ type Controller struct {
 	xdsserver       serverv3.Server
 	xdsLocalAddress string
 	xdsLocalPort    int
-	xdsVersion      atomic.Uint64
+	xdsStateMu      sync.Mutex
+	xdsState        map[string]*xdsNodeState
 
 	tunnelManager *tunnels.TunnelManager
 }
@@ -163,6 +173,7 @@ func New(
 		grpcrouteListerSynced:      grpcrouteInformer.Informer().HasSynced,
 		referenceGrantLister:       referenceGrantInformer.Lister(),
 		referenceGrantListerSynced: referenceGrantInformer.Informer().HasSynced,
+		xdsState:                   make(map[string]*xdsNodeState),
 	}
 	_, err := gatewayClassInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
@@ -415,7 +426,7 @@ func (c *Controller) Run(ctx context.Context) error {
 
 	logger.Info("Starting Envoy proxy controller")
 	c.xdscache = cachev3.NewSnapshotCache(false, cachev3.IDHash{}, nil)
-	c.xdsserver = serverv3.NewServer(ctx, c.xdscache, &xdsCallbacks{})
+	c.xdsserver = serverv3.NewServer(ctx, c.xdscache, newXDSCallbacks(c))
 
 	var grpcOptions []grpc.ServerOption
 	grpcOptions = append(grpcOptions,
@@ -732,10 +743,8 @@ func GetControlPlaneAddress() (string, error) {
 	return "", fmt.Errorf("no suitable global unicast IPv4 address found on any active non-loopback interface")
 }
 
-func (c *Controller) UpdateXDSServer(ctx context.Context, nodeid string, resources map[resourcev3.Type][]envoyproxytypes.Resource) error {
-	c.xdsVersion.Add(1)
-
-	snapshot, err := cachev3.NewSnapshot(fmt.Sprintf("%d", c.xdsVersion.Load()), resources)
+func (c *Controller) UpdateXDSServer(ctx context.Context, nodeid, version string, resources map[resourcev3.Type][]envoyproxytypes.Resource) error {
+	snapshot, err := cachev3.NewSnapshot(version, resources)
 	if err != nil {
 		return fmt.Errorf("failed to create new snapshot cache: %v", err)
 
@@ -749,9 +758,398 @@ func (c *Controller) UpdateXDSServer(ctx context.Context, nodeid string, resourc
 	return nil
 }
 
+// xdsNodeState tracks the xDS conversation with a single Envoy instance (one
+// per Gateway). Guarded by Controller.xdsStateMu.
+type xdsNodeState struct {
+	gatewayKey string
+	version    string
+	required   sets.Set[string]
+	held       map[string]string
+	// newestStream records the highest xDS stream ID seen for each type URL.
+	// Kept under Controller.xdsStateMu so superseded-stream checks are atomic
+	// with held/NACK updates and closing a newer stream does not let an older
+	// stalled stream overwrite confirmed state.
+	newestStream map[string]int64
+	// nackErrs is keyed by type URL: several types can reject the same
+	// version, and the sotw cache resends a NACKed snapshot indefinitely, so
+	// a single slot would report a change on every alternation and requeue
+	// the gateway once per NACK round-trip.
+	nackErrs map[string]error
+}
+
+func newXDSNodeState() *xdsNodeState {
+	return &xdsNodeState{
+		held:         make(map[string]string),
+		newestStream: make(map[string]int64),
+		nackErrs:     make(map[string]error),
+	}
+}
+
+// superseded reports whether a newer stream already reported for the type URL,
+// recording streamID as the newest otherwise. On one stream Envoy's reports
+// arrive in order, but a request still in flight on an old stream when Envoy
+// reconnects can arrive after the new stream's reports and would overwrite
+// them with what Envoy held before. The sotw server numbers streams in
+// increasing order.
+func (s *xdsNodeState) superseded(streamID int64, typeURL string) bool {
+	if s.newestStream[typeURL] > streamID {
+		return true
+	}
+	s.newestStream[typeURL] = streamID
+	return false
+}
+
+// recordHeld records the version Envoy reports holding for one type URL,
+// returning true when the report completes the required set for the current
+// version.
+func (s *xdsNodeState) recordHeld(typeURL string, versionInfo string) bool {
+	wasHeld := s.holdsCurrent()
+	s.held[typeURL] = versionInfo
+	return !wasHeld && s.holdsCurrent()
+}
+
+// newVersion transitions the state to a new version about to be pushed and
+// prunes and returns the held entries of other versions.
+func (s *xdsNodeState) newVersion(version string, required sets.Set[string]) map[string]string {
+	s.version = version
+	s.required = required
+	clear(s.nackErrs)
+	pruned := make(map[string]string)
+	for t, v := range s.held {
+		if v != s.version {
+			pruned[t] = v
+			delete(s.held, t)
+		}
+	}
+	return pruned
+}
+
+// reinstateHeld restores pruned held entries after a failed push so its
+// earlier reports count again; without them a revert to a version Envoy kept
+// would never get a response from the cache and the gateway would stay
+// pending.
+func (s *xdsNodeState) reinstateHeld(pruned map[string]string) {
+	for t, v := range pruned {
+		if _, ok := s.held[t]; !ok {
+			s.held[t] = v
+		}
+	}
+}
+
+// Update the error state for one type URL, returning true if its error changed.
+func (s *xdsNodeState) updateNackError(typeURL string, err error) bool {
+	prevError, ok := s.nackErrs[typeURL]
+	s.nackErrs[typeURL] = err
+	return !ok || prevError.Error() != err.Error()
+}
+
+// clearNackError drops the error state for one type URL, returning true if
+// there was one.
+func (s *xdsNodeState) clearNackError(typeURL string) bool {
+	if _, ok := s.nackErrs[typeURL]; !ok {
+		return false
+	}
+	delete(s.nackErrs, typeURL)
+	return true
+}
+
+// nackError aggregates the per-type NACK errors into a single error, ordered
+// by type URL so the message is stable however the NACKs arrive.
+func (s *xdsNodeState) nackError() error {
+	if len(s.nackErrs) == 0 {
+		return nil
+	}
+	typeURLs := make([]string, 0, len(s.nackErrs))
+	for t := range s.nackErrs {
+		typeURLs = append(typeURLs, t)
+	}
+	sort.Strings(typeURLs)
+	messages := make([]string, 0, len(typeURLs))
+	for _, t := range typeURLs {
+		messages = append(messages, s.nackErrs[t].Error())
+	}
+	return errors.New(strings.Join(messages, "; "))
+}
+
+// holdsCurrent reports whether Envoy holds the current version for every
+// required type URL.
+func (s *xdsNodeState) holdsCurrent() bool {
+	if s.version == "" {
+		return false
+	}
+	for t := range s.required {
+		if s.held[t] != s.version {
+			return false
+		}
+	}
+	return true
+}
+
+// requiredACKTypes returns the type URLs whose ACK is required before the
+// given snapshot counts as accepted by Envoy.
+//
+// NOTE: requiring RDS whenever both listeners and route configurations are
+// present assumes a listener references a route configuration. That holds
+// for HTTP(S) listeners, but when adding support for lower-layer listeners
+// (e.g. TCP listener), this needs updating.
+func requiredACKTypes(resources map[resourcev3.Type][]envoyproxytypes.Resource) sets.Set[string] {
+	required := sets.New(resourcev3.ClusterType, resourcev3.ListenerType)
+	if len(resources[resourcev3.ListenerType]) > 0 && len(resources[resourcev3.RouteType]) > 0 {
+		required.Insert(resourcev3.RouteType)
+	}
+	return required
+}
+
+// computeResourcesHash returns a SHA-256 content hash of the given xDS
+// resources, used as the snapshot version string.
+func computeResourcesHash(resources map[resourcev3.Type][]envoyproxytypes.Resource) (string, error) {
+	h := sha256.New()
+	typeKeys := make([]string, 0, len(resources))
+	for t := range resources {
+		typeKeys = append(typeKeys, t)
+	}
+	sort.Strings(typeKeys)
+	// Length-prefix every chunk so distinct resource sets cannot concatenate
+	// to the same byte stream.
+	var sizeBuf [binary.MaxVarintLen64]byte
+	writeChunk := func(b []byte) {
+		n := binary.PutUvarint(sizeBuf[:], uint64(len(b)))
+		h.Write(sizeBuf[:n])
+		h.Write(b)
+	}
+	for _, t := range typeKeys {
+		rs := resources[t]
+		serialised := make([][]byte, len(rs))
+		for i, r := range rs {
+			b, err := proto.MarshalOptions{Deterministic: true}.Marshal(r)
+			if err != nil {
+				return "", fmt.Errorf("failed to serialise %s resource for hashing: %w", t, err)
+			}
+			serialised[i] = b
+		}
+		slices.SortFunc(serialised, bytes.Compare)
+		writeChunk([]byte(t))
+		for _, b := range serialised {
+			writeChunk(b)
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func (c *Controller) applyXDSConfig(ctx context.Context, nodeID, gatewayKey string, resources map[resourcev3.Type][]envoyproxytypes.Resource) (pending bool, xdsErr error) {
+	version, err := computeResourcesHash(resources)
+	if err != nil {
+		return false, err
+	}
+
+	c.xdsStateMu.Lock()
+	state, ok := c.xdsState[nodeID]
+	if !ok {
+		state = newXDSNodeState()
+		c.xdsState[nodeID] = state
+	}
+	state.gatewayKey = gatewayKey
+	push := state.version != version
+	var pruned map[string]string
+	if push {
+		pruned = state.newVersion(version, requiredACKTypes(resources))
+	}
+	c.xdsStateMu.Unlock()
+
+	if push {
+		if err := c.UpdateXDSServer(ctx, nodeID, version, resources); err != nil {
+			c.xdsStateMu.Lock()
+			state.version = "" // force a re-push on the next sync
+			state.reinstateHeld(pruned)
+			c.xdsStateMu.Unlock()
+			return false, err
+		}
+	}
+
+	c.xdsStateMu.Lock()
+	defer c.xdsStateMu.Unlock()
+	if err := state.nackError(); err != nil {
+		return false, err
+	}
+	return !state.holdsCurrent(), nil
+}
+
+// xdsVerdict is what a request from Envoy says about the current version.
+type xdsVerdict int
+
+const (
+	// noVerdict: the request says nothing about the current version.
+	noVerdict xdsVerdict = iota
+	acceptsCurrent
+	rejectsCurrent
+)
+
+// interpret Envoy's DiscoveryRequest to determine its verdict or returning
+// noVerdict if the version is not current.
+func (s *xdsNodeState) verdict(req *discoveryv3.DiscoveryRequest, lastResponse *xdsResponse) xdsVerdict {
+	switch {
+	case s.version == "":
+		// No push is in effect, so there is nothing to judge.
+		return noVerdict
+	case req.ErrorDetail == nil:
+		// An ACK, or an initial request, names the version Envoy accepted.
+		if req.VersionInfo == s.version {
+			return acceptsCurrent
+		}
+		return noVerdict
+	case lastResponse != nil && lastResponse.nonce == req.ResponseNonce && lastResponse.version == s.version:
+		// A NACK rejects the response its nonce names. Its version_info
+		// cannot tell which one: it names what Envoy still holds, and with
+		// xDS subscriptions Envoy can hold the current version for a subset
+		// of a type's resources (e.g. the first listener's route) and then
+		// reject the response that adds the rest.
+		return rejectsCurrent
+	default:
+		// A NACK of an earlier response, e.g. of a since-reverted push.
+		return noVerdict
+	}
+}
+
+// nackReason returns Envoy's explanation of a NACK.
+func nackReason(req *discoveryv3.DiscoveryRequest) string {
+	if message := req.ErrorDetail.GetMessage(); message != "" {
+		return message
+	}
+	return "unknown error"
+}
+
+// handleXDSRequest processes a DiscoveryRequest from Envoy: an initial
+// request, an ACK or a NACK. It drops requests from superseded streams, then
+// records the version Envoy reports holding and its verdict on the current
+// version.
+func (c *Controller) handleXDSRequest(streamID int64, req *discoveryv3.DiscoveryRequest, lastResponse *xdsResponse) {
+	nodeID := req.Node.GetId()
+	if nodeID == "" {
+		return
+	}
+	typeURL := req.TypeUrl
+
+	c.xdsStateMu.Lock()
+	state, ok := c.xdsState[nodeID]
+	if !ok {
+		// Envoy connected before this gateway was synced. Record what Envoy reports
+		// so the first sync can tell whether its config is already acknowledged.
+		state = newXDSNodeState()
+		c.xdsState[nodeID] = state
+	}
+	if state.superseded(streamID, typeURL) {
+		c.xdsStateMu.Unlock()
+		klog.V(2).Infof("xDS stream %d of node %s was superseded for type %s, ignoring its request", streamID, nodeID, typeURL)
+		return
+	}
+	gatewayKey := state.gatewayKey
+
+	changed := state.recordHeld(typeURL, req.VersionInfo)
+	if changed {
+		klog.V(2).Infof("xDS node %s holds configuration version %s for every required type", nodeID, req.VersionInfo)
+	}
+	switch state.verdict(req, lastResponse) {
+	case acceptsCurrent:
+		// Only an ACK clears a rejection: with several resources of a type,
+		// Envoy can hold the current version for some while rejecting the rest.
+		if state.clearNackError(typeURL) {
+			changed = true
+		}
+	case rejectsCurrent:
+		nackErr := fmt.Errorf("Envoy rejected the configuration (type %s): %s", typeURL, nackReason(req)) // nolint:staticcheck
+		if state.updateNackError(typeURL, nackErr) {
+			changed = true
+			klog.Warningf("xDS NACK from node %s: %v", nodeID, nackErr)
+		}
+	case noVerdict:
+		if req.ErrorDetail != nil {
+			klog.V(2).Infof("xDS node %s rejected a superseded configuration (type %s) and holds version %q: %s", nodeID, typeURL, req.VersionInfo, nackReason(req))
+		}
+	}
+	c.xdsStateMu.Unlock()
+
+	if changed && gatewayKey != "" {
+		c.gatewayqueue.Add(gatewayKey)
+	}
+}
+
+// forgetXDSNode clears the snapshot and the ACK/NACK tracking state of a node,
+// for a deleted gateway or before its container is recreated.
+//
+// Clearing the snapshot also drops the cache's open watches of the node, so
+// this must run while no Envoy of the node is connected.
+func (c *Controller) forgetXDSNode(nodeID string) {
+	c.xdscache.ClearSnapshot(nodeID)
+	c.xdsStateMu.Lock()
+	defer c.xdsStateMu.Unlock()
+	delete(c.xdsState, nodeID)
+}
+
 var _ serverv3.Callbacks = &xdsCallbacks{}
 
-type xdsCallbacks struct{}
+// xdsCallbacks receives the sotw server's stream events. It owns the
+// per-stream response state: the latest response sent for each stream and type
+// URL, so that a request's response_nonce can be correlated with the response
+// it answers. Node-level stream ordering and ACK/NACK state stay with the
+// controller.
+type xdsCallbacks struct {
+	ctrl *Controller
+
+	mu        sync.Mutex
+	responses map[xdsResponseKey]*xdsResponse
+}
+
+func newXDSCallbacks(ctrl *Controller) *xdsCallbacks {
+	return &xdsCallbacks{
+		ctrl:      ctrl,
+		responses: make(map[xdsResponseKey]*xdsResponse),
+	}
+}
+
+// xdsResponseKey identifies the stream and type URL a DiscoveryResponse was
+// sent on.
+type xdsResponseKey struct {
+	streamID int64
+	typeURL  string
+}
+
+// xdsResponse is the version and nonce of the latest response sent to Envoy
+// for one stream and type URL.
+type xdsResponse struct {
+	version string
+	nonce   string
+}
+
+// recordResponse remembers the latest response sent on a stream for a type
+// URL. The sotw server assigns the nonce and invokes OnStreamResponse before
+// handing the response to gRPC, so the entry is always in place before
+// Envoy's answer can arrive.
+func (cb *xdsCallbacks) recordResponse(streamID int64, resp *discoveryv3.DiscoveryResponse) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	cb.responses[xdsResponseKey{streamID: streamID, typeURL: resp.TypeUrl}] = &xdsResponse{version: resp.VersionInfo, nonce: resp.Nonce}
+}
+
+// lastResponse returns the latest response sent on a stream for a type URL,
+// nil when none was. Responses are replaced, never modified, so the caller
+// can read it without the lock.
+func (cb *xdsCallbacks) lastResponse(streamID int64, typeURL string) *xdsResponse {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	return cb.responses[xdsResponseKey{streamID: streamID, typeURL: typeURL}]
+}
+
+// forgetStream drops the tracking for a closed stream. Stream IDs are never
+// reused, so the entries could only leak.
+func (cb *xdsCallbacks) forgetStream(streamID int64) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	for key := range cb.responses {
+		if key.streamID == streamID {
+			delete(cb.responses, key)
+		}
+	}
+}
 
 func (cb *xdsCallbacks) OnStreamOpen(ctx context.Context, id int64, typ string) error {
 	klog.V(2).Infof("xDS stream %d opened for type %s", id, typ)
@@ -763,13 +1161,16 @@ func (cb *xdsCallbacks) OnStreamClosed(ctx context.Context, id int64, node *core
 		nodeID = node.GetId()
 	}
 	klog.V(2).Infof("xDS stream %d closed for node %s", id, nodeID)
+	cb.forgetStream(id)
 }
 func (cb *xdsCallbacks) OnStreamRequest(ctx context.Context, id int64, req *discoveryv3.DiscoveryRequest) error {
 	klog.V(5).Infof("xDS stream %d received request for type %s from node %s", id, req.TypeUrl, req.Node.GetId())
+	cb.ctrl.handleXDSRequest(id, req, cb.lastResponse(id, req.TypeUrl))
 	return nil
 }
 func (cb *xdsCallbacks) OnStreamResponse(ctx context.Context, id int64, req *discoveryv3.DiscoveryRequest, resp *discoveryv3.DiscoveryResponse) {
 	klog.V(5).Infof("xDS stream %d sent response for type %s to node %s", id, resp.TypeUrl, req.Node.GetId())
+	cb.recordResponse(id, resp)
 }
 func (cb *xdsCallbacks) OnFetchRequest(ctx context.Context, req *discoveryv3.DiscoveryRequest) error {
 	klog.V(5).Infof("xDS fetch request received for type %s from node %s", req.TypeUrl, req.Node.GetId())

@@ -7,7 +7,9 @@ import (
 	"net"
 	"reflect"
 	"slices"
+	"sort"
 	"time"
+	"unicode/utf8"
 
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -17,7 +19,6 @@ import (
 	hcm "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	envoyproxytypes "github.com/envoyproxy/go-control-plane/pkg/cache/types"
-	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
 	resourcev3 "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
 	"google.golang.org/protobuf/types/known/durationpb"
 
@@ -92,6 +93,7 @@ func (c *Controller) syncGateway(ctx context.Context, key string) error {
 	setAcceptedCondition(newGw)
 
 	var xdsErr error
+	var xdsPending bool
 	if meta.IsStatusConditionTrue(newGw.Status.Conditions, string(gatewayv1.GatewayConditionAccepted)) {
 		containerName := gatewayName(c.clusterName, namespace, name)
 		klog.Infof("Syncing Gateway %s, container %s", key, containerName)
@@ -123,8 +125,12 @@ func (c *Controller) syncGateway(ctx context.Context, key string) error {
 				})
 		}
 
-		// Apply the desired state to the data plane (Envoy).
-		xdsErr = c.UpdateXDSServer(ctx, containerName, envoyResources)
+		// Apply the desired state to the data plane (Envoy) and check whether
+		// Envoy has confirmed it: the xDS push is asynchronous, so the config
+		// is only programmed once Envoy ACKs it, and a NACK (e.g. for an
+		// invalid regex Envoy rejects at load time) surfaces as an error here
+		// on the resync triggered by the NACK callback.
+		xdsPending, xdsErr = c.applyXDSConfig(ctx, containerName, key, envoyResources)
 
 		// forward traffic from the host on Mac and Windows
 		if c.tunnelManager != nil {
@@ -135,7 +141,7 @@ func (c *Controller) syncGateway(ctx context.Context, key string) error {
 		}
 	}
 
-	setProgrammedCondition(newGw, xdsErr)
+	setProgrammedCondition(newGw, xdsErr, xdsPending)
 
 	if !reflect.DeepEqual(gw.Status, newGw.Status) {
 		_, err := c.gwClient.GatewayV1().Gateways(newGw.Namespace).UpdateStatus(ctx, newGw, metav1.UpdateOptions{})
@@ -200,7 +206,10 @@ func (c *Controller) buildEnvoyResourcesForGateway(gateway *gatewayv1.Gateway) (
 	// Process Listeners by Port
 	for port, listeners := range listenersByPort {
 		// Prepare to collect ALL virtual hosts for this port into a single list.
+		// Routes are collected with their ranks per domain and ordered by
+		// orderRoutes once every listener's routes are in.
 		virtualHostsForPort := make(map[string]*routev3.VirtualHost)
+		rankedRoutesByDomain := make(map[string][]rankedRoute)
 		routeName := fmt.Sprintf("route-%d", port)
 		// All listeners on a port share one route configuration, so an HTTP
 		// filter needed by any of their routes has to be installed on every
@@ -324,12 +333,12 @@ func (c *Controller) buildEnvoyResourcesForGateway(gateway *gatewayv1.Gateway) (
 								}
 								virtualHostsForPort[domain] = vh
 							}
-							vh.Routes = append(vh.Routes, translation.routes...)
+							rankedRoutesByDomain[domain] = append(rankedRoutesByDomain[domain], translation.routes...)
 							klog.V(4).Infof("created VirtualHost %s for listener %s with domain %s", vh.Name, listener.
 								Name, domain)
 							if klog.V(4).Enabled() {
-								for _, route := range translation.routes {
-									klog.Infof("adding route %s to VirtualHost %s", route.Name, vh.Name)
+								for _, rr := range translation.routes {
+									klog.Infof("adding route %s to VirtualHost %s", rr.route.Name, vh.Name)
 								}
 							}
 						}
@@ -363,10 +372,14 @@ func (c *Controller) buildEnvoyResourcesForGateway(gateway *gatewayv1.Gateway) (
 		}
 
 		allVirtualHosts := make([]*routev3.VirtualHost, 0, len(virtualHostsForPort))
-		for _, vh := range virtualHostsForPort {
-			sortRoutes(vh.Routes)
+		for domain, vh := range virtualHostsForPort {
+			vh.Routes = orderRoutes(rankedRoutesByDomain[domain])
 			allVirtualHosts = append(allVirtualHosts, vh)
 		}
+		// stable sort order to allow calculating hashes
+		sort.Slice(allVirtualHosts, func(i, j int) bool {
+			return allVirtualHosts[i].Name < allVirtualHosts[j].Name
+		})
 
 		// now aggregate all the listeners on the same port
 		routeConfig := &routev3.RouteConfiguration{
@@ -552,6 +565,9 @@ func (c *Controller) getHTTPRoutesForGateway(gw *gatewayv1.Gateway) []*gatewayv1
 			}
 		}
 	}
+	// The lister returns the routes in random map order; no order is imposed
+	// here because orderRoutes owns route ordering, ranking every Envoy route
+	// by its origin (routeRank).
 	return matchingRoutes
 }
 
@@ -749,25 +765,25 @@ func (c *Controller) deleteGatewayResources(ctx context.Context, name, namespace
 	klog.Infof("Deleting resources for Gateway: %s/%s", namespace, name)
 	containerName := gatewayName(c.clusterName, namespace, name)
 
-	c.xdsVersion.Add(1)
-	version := fmt.Sprintf("%d", c.xdsVersion.Load())
-
-	snapshot, err := cachev3.NewSnapshot(version, map[resourcev3.Type][]envoyproxytypes.Resource{
+	emptyResources := map[resourcev3.Type][]envoyproxytypes.Resource{
 		resourcev3.ListenerType: {},
 		resourcev3.RouteType:    {},
 		resourcev3.ClusterType:  {},
 		resourcev3.EndpointType: {},
-	})
-	if err != nil {
-		return fmt.Errorf("failed to create empty snapshot for deleted gateway %s: %w", name, err)
 	}
-	if err := c.xdscache.SetSnapshot(ctx, containerName, snapshot); err != nil {
+	// In case of delete failure, deprogram Envoy so its next sync pushes the
+	// configuration again. Leave gatewayKey empty so Envoy's ACK of the empty
+	// snapshot during container teardown does not requeue the deleted gateway.
+	if _, err := c.applyXDSConfig(ctx, containerName, "", emptyResources); err != nil {
 		return fmt.Errorf("failed to set empty snapshot for deleted gateway %s: %w", name, err)
 	}
 
 	if err := c.deleteGatewayContainer(containerName); err != nil {
 		return fmt.Errorf("failed to delete container for gateway %s: %v", name, err)
 	}
+
+	// No Envoy consumes the node any more.
+	c.forgetXDSNode(containerName)
 
 	klog.Infof("Successfully cleared resources for deleted Gateway: %s", name)
 	return nil
@@ -861,9 +877,27 @@ func setAcceptedCondition(newGw *gatewayv1.Gateway) {
 	}
 }
 
+// maxConditionMessageLength is the Kubernetes limit on Condition.Message; a
+// longer message fails the whole status update.
+const maxConditionMessageLength = 32768
+
+// truncateConditionMessage cuts a message that may embed outside text, such as
+// Envoy's reasons for rejecting a configuration, to fit in a status condition.
+func truncateConditionMessage(message string) string {
+	if len(message) <= maxConditionMessageLength {
+		return message
+	}
+	const ellipsis = "..."
+	cut := maxConditionMessageLength - len(ellipsis)
+	for cut > 0 && !utf8.RuneStart(message[cut]) {
+		cut--
+	}
+	return message[:cut] + ellipsis
+}
+
 // setProgrammedCondition sets the Programmed condition for the Gateway.
 // Accepted is expected to already be set on newGw by the time this is called.
-func setProgrammedCondition(newGw *gatewayv1.Gateway, xdsErr error) {
+func setProgrammedCondition(newGw *gatewayv1.Gateway, xdsErr error, xdsPending bool) {
 	switch {
 	case meta.IsStatusConditionFalse(newGw.Status.Conditions, string(gatewayv1.GatewayConditionAccepted)):
 		// A Gateway can never be Programmed=True if Accepted=False.
@@ -875,17 +909,24 @@ func setProgrammedCondition(newGw *gatewayv1.Gateway, xdsErr error) {
 			ObservedGeneration: newGw.Generation,
 		})
 	case xdsErr != nil:
-		// If the Envoy update fails, the Gateway is not programmed.
+		// The Envoy update failed or Envoy rejected (NACKed) the config.
 		meta.SetStatusCondition(&newGw.Status.Conditions, metav1.Condition{
 			Type:               string(gatewayv1.GatewayConditionProgrammed),
 			Status:             metav1.ConditionFalse,
 			Reason:             "ReconciliationError",
-			Message:            fmt.Sprintf("Failed to program envoy config: %s", xdsErr.Error()),
+			Message:            truncateConditionMessage(fmt.Sprintf("Failed to program envoy config: %s", xdsErr.Error())),
 			ObservedGeneration: newGw.Generation,
 		})
-	default:
-		// If the Envoy update succeeds:
-
+	case xdsPending:
+		// The config was pushed but Envoy has not yet ACKed or NACKed it.
+		meta.SetStatusCondition(&newGw.Status.Conditions, metav1.Condition{
+			Type:               string(gatewayv1.GatewayConditionProgrammed),
+			Status:             metav1.ConditionUnknown,
+			Reason:             string(gatewayv1.GatewayReasonPending),
+			Message:            "Waiting for Envoy to acknowledge the configuration",
+			ObservedGeneration: newGw.Generation,
+		})
+	default: // Envoy acknowledged the configuration:
 		// Check if all addresses were assigned.
 		totalAddresses := len(newGw.Spec.Addresses)
 		addressAssigned := 0

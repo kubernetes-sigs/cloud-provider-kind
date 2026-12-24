@@ -75,9 +75,9 @@
     # Apply the Gateway and HTTPRoute manifests
     kubectl apply -f "$BATS_TEST_DIRNAME"/../examples/ingress_foo_bar.yaml
 
-    # Wait for the backend application pod to be ready
+    # Wait for the backend application pods to be ready
     kubectl wait --for=condition=ready pods -l app=foo --timeout=60s
-    kubectl wait --for=condition=ready pods -l app=foo --timeout=60s
+    kubectl wait --for=condition=ready pods -l app=bar --timeout=60s
 
     # Give the controller time to reconcile
     echo "Waiting for reconciliation..."
