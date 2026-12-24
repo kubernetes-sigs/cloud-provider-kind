@@ -765,6 +765,11 @@ type xdsNodeState struct {
 	version    string
 	required   sets.Set[string]
 	held       map[string]string
+	// newestStream records the highest xDS stream ID seen for each type URL.
+	// Kept under Controller.xdsStateMu so superseded-stream checks are atomic
+	// with held/NACK updates and closing a newer stream does not let an older
+	// stalled stream overwrite confirmed state.
+	newestStream map[string]int64
 	// nackErrs is keyed by type URL: several types can reject the same
 	// version, and the sotw cache resends a NACKed snapshot indefinitely, so
 	// a single slot would report a change on every alternation and requeue
@@ -773,7 +778,25 @@ type xdsNodeState struct {
 }
 
 func newXDSNodeState() *xdsNodeState {
-	return &xdsNodeState{held: make(map[string]string), nackErrs: make(map[string]error)}
+	return &xdsNodeState{
+		held:         make(map[string]string),
+		newestStream: make(map[string]int64),
+		nackErrs:     make(map[string]error),
+	}
+}
+
+// superseded reports whether a newer stream already reported for the type URL,
+// recording streamID as the newest otherwise. On one stream Envoy's reports
+// arrive in order, but a request still in flight on an old stream when Envoy
+// reconnects can arrive after the new stream's reports and would overwrite
+// them with what Envoy held before. The sotw server numbers streams in
+// increasing order.
+func (s *xdsNodeState) superseded(streamID int64, typeURL string) bool {
+	if s.newestStream[typeURL] > streamID {
+		return true
+	}
+	s.newestStream[typeURL] = streamID
+	return false
 }
 
 // recordHeld records the version Envoy reports holding for one type URL,
@@ -996,9 +1019,10 @@ func nackReason(req *discoveryv3.DiscoveryRequest) string {
 }
 
 // handleXDSRequest processes a DiscoveryRequest from Envoy: an initial
-// request, an ACK or a NACK. It records the version Envoy reports holding,
-// then the request's verdict on the current version.
-func (c *Controller) handleXDSRequest(req *discoveryv3.DiscoveryRequest, lastResponse *xdsResponse) {
+// request, an ACK or a NACK. It drops requests from superseded streams, then
+// records the version Envoy reports holding and its verdict on the current
+// version.
+func (c *Controller) handleXDSRequest(streamID int64, req *discoveryv3.DiscoveryRequest, lastResponse *xdsResponse) {
 	nodeID := req.Node.GetId()
 	if nodeID == "" {
 		return
@@ -1012,6 +1036,11 @@ func (c *Controller) handleXDSRequest(req *discoveryv3.DiscoveryRequest, lastRes
 		// so the first sync can tell whether its config is already acknowledged.
 		state = newXDSNodeState()
 		c.xdsState[nodeID] = state
+	}
+	if state.superseded(streamID, typeURL) {
+		c.xdsStateMu.Unlock()
+		klog.V(2).Infof("xDS stream %d of node %s was superseded for type %s, ignoring its request", streamID, nodeID, typeURL)
+		return
 	}
 	gatewayKey := state.gatewayKey
 
@@ -1059,32 +1088,22 @@ func (c *Controller) forgetXDSNode(nodeID string) {
 var _ serverv3.Callbacks = &xdsCallbacks{}
 
 // xdsCallbacks receives the sotw server's stream events. It owns the
-// per-stream state: the latest response sent for each stream and type URL,
-// so that a request's response_nonce can be correlated with the response it
-// answers, and the newest stream of each node and type URL, so that requests
-// from a superseded stream are ignored. Node-level ACK/NACK state stays with
-// the controller.
+// per-stream response state: the latest response sent for each stream and type
+// URL, so that a request's response_nonce can be correlated with the response
+// it answers. Node-level stream ordering and ACK/NACK state stay with the
+// controller.
 type xdsCallbacks struct {
 	ctrl *Controller
 
 	mu        sync.Mutex
 	responses map[xdsResponseKey]*xdsResponse
-	newest    map[xdsSubscriptionKey]int64
 }
 
 func newXDSCallbacks(ctrl *Controller) *xdsCallbacks {
 	return &xdsCallbacks{
 		ctrl:      ctrl,
 		responses: make(map[xdsResponseKey]*xdsResponse),
-		newest:    make(map[xdsSubscriptionKey]int64),
 	}
-}
-
-// xdsSubscriptionKey identifies a node's subscription to a type URL, which
-// one stream at a time serves.
-type xdsSubscriptionKey struct {
-	nodeID  string
-	typeURL string
 }
 
 // xdsResponseKey identifies the stream and type URL a DiscoveryResponse was
@@ -1120,24 +1139,6 @@ func (cb *xdsCallbacks) lastResponse(streamID int64, typeURL string) *xdsRespons
 	return cb.responses[xdsResponseKey{streamID: streamID, typeURL: typeURL}]
 }
 
-// superseded reports whether a newer stream serves the node's subscription to
-// the type URL, recording the stream as the newest otherwise. On one stream
-// Envoy's reports arrive in order, but a request still in flight on the old
-// stream when Envoy reconnects, or from an old container sharing the node ID
-// while it is replaced, can arrive after the new stream's reports and would
-// overwrite them with what Envoy held before. The sotw server numbers streams
-// in increasing order.
-func (cb *xdsCallbacks) superseded(streamID int64, nodeID, typeURL string) bool {
-	cb.mu.Lock()
-	defer cb.mu.Unlock()
-	key := xdsSubscriptionKey{nodeID: nodeID, typeURL: typeURL}
-	if cb.newest[key] > streamID {
-		return true
-	}
-	cb.newest[key] = streamID
-	return false
-}
-
 // forgetStream drops the tracking for a closed stream. Stream IDs are never
 // reused, so the entries could only leak.
 func (cb *xdsCallbacks) forgetStream(streamID int64) {
@@ -1146,11 +1147,6 @@ func (cb *xdsCallbacks) forgetStream(streamID int64) {
 	for key := range cb.responses {
 		if key.streamID == streamID {
 			delete(cb.responses, key)
-		}
-	}
-	for key, id := range cb.newest {
-		if id == streamID {
-			delete(cb.newest, key)
 		}
 	}
 }
@@ -1169,11 +1165,7 @@ func (cb *xdsCallbacks) OnStreamClosed(ctx context.Context, id int64, node *core
 }
 func (cb *xdsCallbacks) OnStreamRequest(ctx context.Context, id int64, req *discoveryv3.DiscoveryRequest) error {
 	klog.V(5).Infof("xDS stream %d received request for type %s from node %s", id, req.TypeUrl, req.Node.GetId())
-	if cb.superseded(id, req.Node.GetId(), req.TypeUrl) {
-		klog.V(2).Infof("xDS stream %d of node %s was superseded for type %s, ignoring its request", id, req.Node.GetId(), req.TypeUrl)
-		return nil
-	}
-	cb.ctrl.handleXDSRequest(req, cb.lastResponse(id, req.TypeUrl))
+	cb.ctrl.handleXDSRequest(id, req, cb.lastResponse(id, req.TypeUrl))
 	return nil
 }
 func (cb *xdsCallbacks) OnStreamResponse(ctx context.Context, id int64, req *discoveryv3.DiscoveryRequest, resp *discoveryv3.DiscoveryResponse) {

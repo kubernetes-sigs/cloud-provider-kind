@@ -805,9 +805,6 @@ func Test_streamCloseDropsTracking(t *testing.T) {
 	if len(envoy.cb.responses) != 0 {
 		t.Errorf("closing the stream should drop its response tracking, got %v", envoy.cb.responses)
 	}
-	if len(envoy.cb.newest) != 0 {
-		t.Errorf("closing the stream should drop its subscriptions, got %v", envoy.cb.newest)
-	}
 }
 
 func Test_applyXDSConfig_staleNACKKeepsRejection(t *testing.T) {
@@ -851,11 +848,14 @@ func Test_applyXDSConfig_supersededStream(t *testing.T) {
 	// respond to a node already holding the current version, so nothing would
 	// ever correct the record and the gateway would stay pending.
 	tests := []struct {
-		name       string
-		errMessage string
+		name         string
+		errMessage   string
+		closeCurrent bool
 	}{
 		{name: "delayed ACK"},
 		{name: "delayed NACK", errMessage: "bad regex"},
+		{name: "delayed ACK after newer stream closes", closeCurrent: true},
+		{name: "delayed NACK after newer stream closes", errMessage: "bad regex", closeCurrent: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -872,6 +872,9 @@ func Test_applyXDSConfig_supersededStream(t *testing.T) {
 			current := old.reconnect()
 			current.ackAll(version)
 			drainQueue(c)
+			if tt.closeCurrent {
+				current.close()
+			}
 
 			old.request(resourcev3.RouteType, "", "rds-old", tt.errMessage)
 			if keys := drainQueue(c); len(keys) != 0 {
@@ -964,12 +967,14 @@ func Test_applyXDSConfig_emptyPushThenRecreate(t *testing.T) {
 		resourcev3.EndpointType: {},
 	}
 	emptyVersion := mustHash(t, emptyResources)
-	if _, err := c.applyXDSConfig(ctx, "node-1", "default/gw", emptyResources); err != nil {
+	if _, err := c.applyXDSConfig(ctx, "node-1", "", emptyResources); err != nil {
 		t.Fatalf("unexpected apply error for the empty configuration: %v", err)
 	}
 	envoy.ack(resourcev3.ClusterType, emptyVersion)
 	envoy.ack(resourcev3.ListenerType, emptyVersion)
-	drainQueue(c)
+	if keys := drainQueue(c); len(keys) != 0 {
+		t.Errorf("deprogramming a deleted gateway should not requeue it, got %v", keys)
+	}
 
 	// The gateway is recreated with the same spec while the old container
 	// still runs: the configuration must be pushed again.

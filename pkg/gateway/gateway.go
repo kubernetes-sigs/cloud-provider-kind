@@ -771,9 +771,10 @@ func (c *Controller) deleteGatewayResources(ctx context.Context, name, namespace
 		resourcev3.ClusterType:  {},
 		resourcev3.EndpointType: {},
 	}
-	// In case of delete failure, deprogram Envoy so its next sync push the
-	// configuration again.
-	if _, err := c.applyXDSConfig(ctx, containerName, namespace+"/"+name, emptyResources); err != nil {
+	// In case of delete failure, deprogram Envoy so its next sync pushes the
+	// configuration again. Leave gatewayKey empty so Envoy's ACK of the empty
+	// snapshot during container teardown does not requeue the deleted gateway.
+	if _, err := c.applyXDSConfig(ctx, containerName, "", emptyResources); err != nil {
 		return fmt.Errorf("failed to set empty snapshot for deleted gateway %s: %w", name, err)
 	}
 
