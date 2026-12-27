@@ -530,13 +530,20 @@ func TestTranslateHTTPRouteToEnvoyRoutes_timeoutsAndRetry(t *testing.T) {
 			wantTimeout:    0,
 		},
 		{
-			name: "backendRequest sets the per-try timeout without enabling retries",
+			name: "backendRequest without retries bounds the route timeout",
 			timeouts: &gatewayv1.HTTPRouteTimeouts{
 				BackendRequest: ptr.To(gatewayv1.Duration("250ms")),
 			},
-			wantRetry: &routev3.RetryPolicy{
-				PerTryTimeout: durationpb.New(250 * time.Millisecond),
+			wantTimeoutSet: true,
+			wantTimeout:    250 * time.Millisecond,
+		},
+		{
+			name: "backendRequest alone sets the route timeout even above Envoy's default",
+			timeouts: &gatewayv1.HTTPRouteTimeouts{
+				BackendRequest: ptr.To(gatewayv1.Duration("30s")),
 			},
+			wantTimeoutSet: true,
+			wantTimeout:    30 * time.Second,
 		},
 		{
 			name: "zero backendRequest duration disables the per-try timeout",
@@ -545,14 +552,44 @@ func TestTranslateHTTPRouteToEnvoyRoutes_timeoutsAndRetry(t *testing.T) {
 			},
 		},
 		{
-			name: "request and backendRequest together",
+			name: "tighter backendRequest wins over request without retries",
 			timeouts: &gatewayv1.HTTPRouteTimeouts{
 				Request:        ptr.To(gatewayv1.Duration("10s")),
 				BackendRequest: ptr.To(gatewayv1.Duration("250ms")),
 			},
 			wantTimeoutSet: true,
+			wantTimeout:    250 * time.Millisecond,
+		},
+		{
+			name: "tighter request wins over backendRequest without retries",
+			timeouts: &gatewayv1.HTTPRouteTimeouts{
+				Request:        ptr.To(gatewayv1.Duration("100ms")),
+				BackendRequest: ptr.To(gatewayv1.Duration("250ms")),
+			},
+			wantTimeoutSet: true,
+			wantTimeout:    100 * time.Millisecond,
+		},
+		{
+			name: "zero request with backendRequest keeps backendRequest without retries",
+			timeouts: &gatewayv1.HTTPRouteTimeouts{
+				Request:        ptr.To(gatewayv1.Duration("0s")),
+				BackendRequest: ptr.To(gatewayv1.Duration("250ms")),
+			},
+			wantTimeoutSet: true,
+			wantTimeout:    250 * time.Millisecond,
+		},
+		{
+			name: "request and backendRequest together with retries",
+			timeouts: &gatewayv1.HTTPRouteTimeouts{
+				Request:        ptr.To(gatewayv1.Duration("10s")),
+				BackendRequest: ptr.To(gatewayv1.Duration("250ms")),
+			},
+			retry:          &gatewayv1.HTTPRouteRetry{},
+			wantTimeoutSet: true,
 			wantTimeout:    10 * time.Second,
 			wantRetry: &routev3.RetryPolicy{
+				RetryOn:       "connect-failure,reset-before-request,refused-stream",
+				NumRetries:    wrapperspb.UInt32(1),
 				PerTryTimeout: durationpb.New(250 * time.Millisecond),
 			},
 		},
@@ -598,14 +635,13 @@ func TestTranslateHTTPRouteToEnvoyRoutes_timeoutsAndRetry(t *testing.T) {
 			},
 		},
 		{
-			name: "zero attempts keeps the per-try timeout",
+			name: "zero attempts folds backendRequest into the route timeout",
 			timeouts: &gatewayv1.HTTPRouteTimeouts{
 				BackendRequest: ptr.To(gatewayv1.Duration("250ms")),
 			},
-			retry: &gatewayv1.HTTPRouteRetry{Attempts: ptr.To(0)},
-			wantRetry: &routev3.RetryPolicy{
-				PerTryTimeout: durationpb.New(250 * time.Millisecond),
-			},
+			retry:          &gatewayv1.HTTPRouteRetry{Attempts: ptr.To(0)},
+			wantTimeoutSet: true,
+			wantTimeout:    250 * time.Millisecond,
 		},
 		{
 			name: "backendRequest and retry share one policy",
