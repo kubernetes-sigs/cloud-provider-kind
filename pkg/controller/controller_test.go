@@ -81,3 +81,37 @@ func Test_selectRestConfig(t *testing.T) {
 		})
 	}
 }
+
+func Test_clusterInstance(t *testing.T) {
+	first, err := clusterInstance([]string{"aaa", "bbb"})
+	if err != nil {
+		t.Fatalf("clusterInstance() error = %v", err)
+	}
+
+	// The runtime lists containers in no guaranteed order.
+	reordered, err := clusterInstance([]string{"bbb", "aaa"})
+	if err != nil {
+		t.Fatalf("clusterInstance() error = %v", err)
+	}
+	if reordered != first {
+		t.Errorf("same nodes in another order: got %q, want %q", reordered, first)
+	}
+
+	recreated, err := clusterInstance([]string{"ccc", "ddd"})
+	if err != nil {
+		t.Fatalf("clusterInstance() error = %v", err)
+	}
+	if recreated == first {
+		t.Errorf("recreated cluster has the same instance %q as the original", recreated)
+	}
+
+	// An HA cluster that lost or gained a control-plane node is a different
+	// incarnation.
+	if grown, _ := clusterInstance([]string{"aaa", "bbb", "eee"}); grown == first {
+		t.Errorf("cluster with an extra control-plane node has the same instance %q", grown)
+	}
+
+	if _, err := clusterInstance(nil); err == nil {
+		t.Error("clusterInstance(nil) succeeded, want an error for a cluster without control-plane nodes")
+	}
+}

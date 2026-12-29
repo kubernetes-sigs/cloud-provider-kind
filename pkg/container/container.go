@@ -315,15 +315,19 @@ func parsePortMappings(portMappings map[string][]portMapping) map[string]string 
 	return result
 }
 
-func ListByLabel(label string) ([]string, error) {
-	cmd := kindexec.Command(containerRuntime,
+// ListByLabel returns the IDs of the containers that carry all the given
+// labels, each of the form "key" or "key=value".
+func ListByLabel(labels ...string) ([]string, error) {
+	args := []string{
 		"ps",
 		"-a", // show stopped nodes
-		// filter for nodes with the cluster label
-		"--filter", "label="+label,
-		// format to include the cluster name
-		"--format", `{{.ID }}`,
-	)
+	}
+	// multiple label filters are combined with AND by both docker and podman
+	for _, label := range labels {
+		args = append(args, "--filter", "label="+label)
+	}
+	args = append(args, "--format", `{{.ID }}`)
+	cmd := kindexec.Command(containerRuntime, args...)
 	lines, err := kindexec.OutputLines(cmd)
 	return lines, err
 }

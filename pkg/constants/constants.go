@@ -10,6 +10,12 @@ const (
 	DefaultProxyImageName = "envoyproxy/envoy:v1.33.2"
 	// KIND constants
 	FixedNetworkName = "kind"
+	// KindClusterLabelKey holds the cluster name as value.
+	KindClusterLabelKey = "io.x-k8s.kind.cluster"
+	// KindRoleLabelKey holds the node role as value.
+	KindRoleLabelKey = "io.x-k8s.kind.role"
+	// KindControlPlaneRole is the KindRoleLabelKey value of control-plane nodes.
+	KindControlPlaneRole = "control-plane"
 	// NodeCCMLabelKey
 	NodeCCMLabelKey = "io.x-k8s.cloud-provider-kind.cluster"
 	// LoadBalancerNameLabelKey clustername/serviceNamespace/serviceName
