@@ -11,6 +11,10 @@ function setup_suite {
   mkdir -p "$ARTIFACTS_DIR"
   rm -rf "$ARTIFACTS_DIR"/*
 
+  # keep the test cluster out of ~/.kube/config so the suite does not switch
+  # the current context of whoever runs it
+  export KUBECONFIG="$ARTIFACTS_DIR/kubeconfig"
+
   # Clean up any leftover cluster from a previous run
   kind delete cluster --name "$CLUSTER_NAME" 2>/dev/null || true
 
@@ -19,7 +23,7 @@ function setup_suite {
 
   # build & run cloud-provider-kind with the PROXY protocol example templates
   cd "$BATS_TEST_DIRNAME"/../.. && make
-  nohup "$BATS_TEST_DIRNAME"/../../bin/cloud-provider-kind -v 2 --enable-log-dumping --logs-dir "$ARTIFACTS_DIR" \
+  nohup "$BATS_TEST_DIRNAME"/../../bin/cloud-provider-kind -v 2 --clusters "$CLUSTER_NAME" --enable-log-dumping --logs-dir "$ARTIFACTS_DIR" \
     --loadbalancer-config-dir "$BATS_TEST_DIRNAME"/../../examples/loadbalancer-templates/proxy-protocol \
     > "$ARTIFACTS_DIR"/ccm-kind.log 2>&1 &
   export CCM_PID=$!

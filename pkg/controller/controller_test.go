@@ -115,3 +115,63 @@ func Test_clusterInstance(t *testing.T) {
 		t.Error("clusterInstance(nil) succeeded, want an error for a cluster without control-plane nodes")
 	}
 }
+
+func Test_ClusterFilter_Manages(t *testing.T) {
+	tests := []struct {
+		name   string
+		filter ClusterFilter
+		want   map[string]bool
+	}{
+		{
+			name:   "zero filter manages everything",
+			filter: ClusterFilter{},
+			want:   map[string]bool{"kind": true, "ccm-kind": true},
+		},
+		{
+			name:   "only",
+			filter: ClusterFilter{Only: []string{"ccm-kind"}},
+			want:   map[string]bool{"kind": false, "ccm-kind": true},
+		},
+		{
+			name:   "ignore",
+			filter: ClusterFilter{Ignore: []string{"ccm-kind"}},
+			want:   map[string]bool{"kind": true, "ccm-kind": false},
+		},
+		{
+			name:   "ignore wins over only",
+			filter: ClusterFilter{Only: []string{"kind", "ccm-kind"}, Ignore: []string{"ccm-kind"}},
+			want:   map[string]bool{"kind": true, "ccm-kind": false, "other": false},
+		},
+		{
+			name:   "glob patterns",
+			filter: ClusterFilter{Ignore: []string{"ccm-kind*"}},
+			want:   map[string]bool{"kind": true, "ccm-kind": false, "ccm-kind-1234": false},
+		},
+		{
+			name:   "glob in only",
+			filter: ClusterFilter{Only: []string{"dev-?"}},
+			want:   map[string]bool{"dev-1": true, "dev-12": false, "kind": false},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := tt.filter.Validate(); err != nil {
+				t.Fatalf("Validate() = %v", err)
+			}
+			for cluster, want := range tt.want {
+				if got := tt.filter.Manages(cluster); got != want {
+					t.Errorf("Manages(%q) = %v, want %v", cluster, got, want)
+				}
+			}
+		})
+	}
+}
+
+func Test_ClusterFilter_Validate(t *testing.T) {
+	if err := (ClusterFilter{Only: []string{"kind["}}).Validate(); err == nil {
+		t.Error("Validate() accepted a malformed pattern")
+	}
+	if err := (ClusterFilter{Ignore: []string{"kind["}}).Validate(); err == nil {
+		t.Error("Validate() accepted a malformed ignore pattern")
+	}
+}

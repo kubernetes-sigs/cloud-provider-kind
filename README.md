@@ -132,7 +132,7 @@ $ kubectl label node kind-control-plane node.kubernetes.io/exclude-from-external
 
 ### Running the provider
 
-Once the cluster is running, we need to run the `cloud-provider-kind` in a terminal and keep it running. The `cloud-provider-kind` will monitor all your KIND clusters and `Services` with Type `LoadBalancer` and create the corresponding LoadBalancer containers that will expose those Services.
+Once the cluster is running, we need to run the `cloud-provider-kind` in a terminal and keep it running. By default `cloud-provider-kind` will monitor all your KIND clusters for Gateway API resources and `Services` with Type `LoadBalancer` and create the corresponding LoadBalancer containers that will expose Services and Gateways.
 
 ```sh
 bin/cloud-provider-kind
@@ -142,6 +142,13 @@ I0416 19:58:18.399421 2526219 controller.go:227] Starting service controller
 I0416 19:58:18.399582 2526219 shared_informer.go:273] Waiting for caches to sync for service
 I0416 19:58:18.500460 2526219 shared_informer.go:280] Caches are synced for service
 ...
+```
+
+If you run more than one `cloud-provider-kind`, for example when developing it, use
+`--clusters` and `--ignore-clusters` flags restrict which clusters each instance will manage. For example, to avoid your released `cloud-provider-kind` interfering with e2e tests, you can run it with this glob pattern:
+
+```sh
+bin/cloud-provider-kind --ignore-clusters 'ccm-kind*'
 ```
 
 ### Configuring Proxy Image Registry

@@ -10,3 +10,13 @@
 bats tests/
 bats tests/custom-network
 ```
+
+Each suite creates a kind cluster with a fixed name starting with `ccm-kind`
+and writes its kubeconfig under the suite's `_artifacts` directory.
+
+Only one run of a suite can be in progress at a time.
+
+The suite starts its own `cloud-provider-kind` with `--clusters` set to its
+cluster. If you keep a `cloud-provider-kind` running for your own clusters,
+start it with `--ignore-clusters 'ccm-kind*'` so it leaves the test clusters
+alone.

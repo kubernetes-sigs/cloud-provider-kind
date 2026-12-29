@@ -11,6 +11,10 @@ function setup_suite {
   mkdir -p "$ARTIFACTS_DIR"
   rm -rf "$ARTIFACTS_DIR"/*
 
+  # keep the test cluster out of ~/.kube/config so the suite does not switch
+  # the current context of whoever runs it
+  export KUBECONFIG="$ARTIFACTS_DIR/kubeconfig"
+
   # create custom docker network
   export KIND_EXPERIMENTAL_DOCKER_NETWORK=kind-static
   docker network rm "$KIND_EXPERIMENTAL_DOCKER_NETWORK" 2>/dev/null || true
@@ -28,7 +32,7 @@ function setup_suite {
 
   # build & run cloud-provider-kind
   cd "$BATS_TEST_DIRNAME"/../.. && make
-  nohup "$BATS_TEST_DIRNAME"/../../bin/cloud-provider-kind -v 2 --enable-log-dumping --logs-dir "$ARTIFACTS_DIR" > "$ARTIFACTS_DIR"/ccm-kind.log 2>&1 &
+  nohup "$BATS_TEST_DIRNAME"/../../bin/cloud-provider-kind -v 2 --clusters "$CLUSTER_NAME" --enable-log-dumping --logs-dir "$ARTIFACTS_DIR" > "$ARTIFACTS_DIR"/ccm-kind.log 2>&1 &
   export CCM_PID=$!
 
   # test depend on external connectivity that can be very flaky

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"path"
 	"slices"
 	"strings"
 	"sync"
@@ -43,7 +44,40 @@ var once sync.Once
 
 type Controller struct {
 	kind     *cluster.Provider
+	filter   ClusterFilter
 	clusters map[string]*ccm
+}
+
+// ClusterFilter selects which kind clusters a Controller manages. The zero
+// value manages every cluster on the host. Entries are path.Match patterns,
+// so "ccm-kind*" matches every cluster whose name starts with "ccm-kind".
+type ClusterFilter struct {
+	// Only lists the clusters to manage; empty means all clusters.
+	Only []string
+	// Ignore lists clusters never to manage, even when matched by Only.
+	Ignore []string
+}
+
+// Validate returns an error if any of the patterns is malformed.
+func (f ClusterFilter) Validate() error {
+	for _, pattern := range slices.Concat(f.Only, f.Ignore) {
+		if _, err := path.Match(pattern, ""); err != nil {
+			return fmt.Errorf("invalid cluster name pattern %q: %w", pattern, err)
+		}
+	}
+	return nil
+}
+
+// Manages reports whether the cluster with the given name passes the filter.
+func (f ClusterFilter) Manages(name string) bool {
+	matches := func(pattern string) bool {
+		ok, _ := path.Match(pattern, name)
+		return ok
+	}
+	if slices.ContainsFunc(f.Ignore, matches) {
+		return false
+	}
+	return len(f.Only) == 0 || slices.ContainsFunc(f.Only, matches)
 }
 
 type ccm struct {
@@ -57,10 +91,11 @@ type ccm struct {
 	cancelFn          context.CancelFunc
 }
 
-func New(provider *cluster.Provider) *Controller {
+func New(provider *cluster.Provider, filter ClusterFilter) *Controller {
 	controllersmetrics.Register()
 	return &Controller{
 		kind:     provider,
+		filter:   filter,
 		clusters: make(map[string]*ccm),
 	}
 }
@@ -75,6 +110,13 @@ func (c *Controller) Run(ctx context.Context) {
 		if err != nil {
 			logger.Error(err, "Error listing clusters, retrying...")
 		}
+		clusters = slices.DeleteFunc(clusters, func(name string) bool {
+			if c.filter.Manages(name) {
+				return false
+			}
+			logger.V(3).Info("Ignoring cluster not matching the cluster filter", "cluster", name)
+			return true
+		})
 
 		// add new ones
 		for _, cluster := range clusters {
@@ -475,9 +517,18 @@ func (c *Controller) cleanup() {
 	}
 
 	for _, name := range containers {
-		klog.V(2).Infof("cleaning up container %s", name)
-		err := container.Delete(name)
+		// leave the containers of clusters managed by another instance alone
+		cluster, err := container.GetLabelValue(name, constants.NodeCCMLabelKey)
 		if err != nil {
+			klog.Errorf("error reading cluster label of container %s : %v", name, err)
+			continue
+		}
+		if !c.filter.Manages(cluster) {
+			klog.V(2).Infof("skipping container %s of cluster %s not matching the cluster filter", name, cluster)
+			continue
+		}
+		klog.V(2).Infof("cleaning up container %s", name)
+		if err := container.Delete(name); err != nil {
 			klog.Errorf("error deleting container %s : %v", name, err)
 		}
 	}

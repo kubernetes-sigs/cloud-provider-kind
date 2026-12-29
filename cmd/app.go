@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -32,6 +33,8 @@ var (
 	gatewayChannel       string
 	enableDefaultIngress bool
 	lbConfigDir          string
+	clusterNames         []string
+	ignoredClusterNames  []string
 	version              string
 )
 
@@ -63,6 +66,8 @@ func NewCommand() *cobra.Command {
 	cmd.Flags().StringVar(&gatewayChannel, "gateway-channel", "standard", "define the gateway API release channel to be used (standard, experimental, disabled), by default is standard")
 	cmd.Flags().BoolVar(&enableDefaultIngress, "enable-default-ingress", true, "enable default ingress for the cloud provider kind ingress")
 	cmd.Flags().StringVar(&lbConfigDir, "loadbalancer-config-dir", "", "directory with Envoy templates (lds.yaml.tmpl, cds.yaml.tmpl) that override the built-in ones used to configure the LoadBalancer proxies, see 'dump-loadbalancer-templates'")
+	cmd.Flags().StringSliceVar(&clusterNames, "clusters", nil, "comma-separated names or glob patterns of the kind clusters to manage, by default all clusters are managed")
+	cmd.Flags().StringSliceVar(&ignoredClusterNames, "ignore-clusters", nil, "comma-separated names or glob patterns of kind clusters to leave alone, for example because another cloud-provider-kind manages them")
 
 	cmd.AddCommand(newListImagesCommand())
 	cmd.AddCommand(newVersionCommand())
@@ -172,6 +177,16 @@ func runE(cmd *cobra.Command, args []string) error {
 	}
 	config.DefaultConfig.GatewayReleaseChannel = channel
 
+	clusterFilter := controller.ClusterFilter{Only: clusterNames, Ignore: ignoredClusterNames}
+	if err := clusterFilter.Validate(); err != nil {
+		return err
+	}
+	for _, name := range clusterNames {
+		if slices.Contains(ignoredClusterNames, name) {
+			return fmt.Errorf("cluster %q is given to both --clusters and --ignore-clusters", name)
+		}
+	}
+
 	// initialize log directory
 	if enableLogDump {
 		if logDumpDir == "" {
@@ -277,7 +292,7 @@ func runE(cmd *cobra.Command, args []string) error {
 		option,
 		cluster.ProviderWithLogger(logger),
 	)
-	controller.New(kindProvider).Run(ctx)
+	controller.New(kindProvider, clusterFilter).Run(ctx)
 	return nil
 }
 
