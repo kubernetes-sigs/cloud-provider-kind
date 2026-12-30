@@ -129,78 +129,17 @@ func envoyDuration(field string, value *gatewayv1.Duration) (*durationpb.Duratio
 	return durationpb.New(d), nil
 }
 
-// zeroToNil drops a 0s duration so that Envoy falls back to its default.
-func zeroToNil(d *durationpb.Duration) *durationpb.Duration {
-	if d != nil && d.AsDuration() == 0 {
-		return nil
-	}
-	return d
-}
-
-// ruleTimeouts translates a rule's timeouts and retry stanzas into Envoy's
-// route timeout and retry policy (GEP-1742, GEP-1731).
-//
-// Envoy carries the backendRequest timeout as the per-try timeout of the retry
-// policy. Without retries a single backend request is the whole transaction,
-// so backendRequest instead bounds the route timeout directly and no retry
-// policy is emitted.
-func ruleTimeouts(timeouts *gatewayv1.HTTPRouteTimeouts, retry *gatewayv1.HTTPRouteRetry) (*durationpb.Duration, *routev3.RetryPolicy, error) {
-	var request, backendRequest *durationpb.Duration
-	if timeouts != nil {
-		var err error
-		// timeouts.request -> Envoy's route timeout. 0s is kept as it is what
-		// disables Envoy's default 15s timeout.
-		request, err = envoyDuration("timeouts.request", timeouts.Request)
-		if err != nil {
-			return nil, nil, err
-		}
-		// timeouts.backendRequest 0s means no timeout, which is nil to Envoy.
-		backendRequest, err = envoyDuration("timeouts.backendRequest", timeouts.BackendRequest)
-		if err != nil {
-			return nil, nil, err
-		}
-		backendRequest = zeroToNil(backendRequest)
-	}
-
-	var policy *routev3.RetryPolicy
-	if retry != nil {
-		var err error
-		policy, err = retryPolicy(retry)
-		if err != nil {
-			return nil, nil, err
-		}
-	}
-	if policy == nil {
-		// No retries, or an explicit attempts: 0, so the backend request is
-		// the whole transaction and backendRequest can bound it directly.
-		return minTimeout(request, backendRequest), nil, nil
-	}
-	policy.PerTryTimeout = backendRequest
-	return request, policy, nil
-}
-
-// minTimeout returns the tighter of the request and backendRequest timeouts.
-// A 0s request disables the timeout and an unset request leaves Envoy's
-// default, so in both cases a backendRequest is the only bound and is used
-// as is.
-func minTimeout(request, backendRequest *durationpb.Duration) *durationpb.Duration {
-	if backendRequest == nil {
-		return request
-	}
-	if request == nil || request.AsDuration() == 0 || request.AsDuration() > backendRequest.AsDuration() {
-		return backendRequest
-	}
-	return request
-}
-
 // Sub L7 events that should be retried, see GEP 1731. Note that reset
 // is absent as that includes situations when the state of the request
 // is not known and retrying would be unsafe for non-idempotent requests.
 var retryOnConnectionError = []string{"connect-failure", "reset-before-request", "refused-stream"}
 
-// retryPolicy builds the Envoy retry policy of a retry stanza, or nil when
-// the stanza disables retries.
-func retryPolicy(retry *gatewayv1.HTTPRouteRetry) (*routev3.RetryPolicy, error) {
+// ruleRetry builds the Envoy retry policy of a rule (GEP-1731), or nil when
+// the rule has no retry stanza or disables retries.
+func ruleRetry(retry *gatewayv1.HTTPRouteRetry, backendRequest *gatewayv1.Duration) (*routev3.RetryPolicy, error) {
+	if retry == nil {
+		return nil, nil
+	}
 	attempts := ptr.Deref(retry.Attempts, 1)
 	if attempts < 0 {
 		return nil, fmt.Errorf("invalid retry.attempts %d", attempts)
@@ -226,18 +165,56 @@ func retryPolicy(retry *gatewayv1.HTTPRouteRetry) (*routev3.RetryPolicy, error) 
 	if err != nil {
 		return nil, err
 	}
-	// backoff 0s keeps Envoy's default (25ms) so we need nil.
-	backoff = zeroToNil(backoff)
+	perTry, err := envoyDuration("timeouts.backendRequest", backendRequest)
+	if err != nil {
+		return nil, err
+	}
 
 	policy := &routev3.RetryPolicy{
 		RetryOn:              strings.Join(conditions, ","),
 		NumRetries:           wrapperspb.UInt32(uint32(attempts)),
 		RetriableStatusCodes: codes,
 	}
-	if backoff != nil {
+	// Envoy rejects a zero base interval. Leaving RetryBackOff unset keeps
+	// Envoy's default base interval of 25ms.
+	if backoff != nil && backoff.AsDuration() > 0 {
 		policy.RetryBackOff = &routev3.RetryPolicy_RetryBackOff{BaseInterval: backoff}
 	}
+	// A 0s backendRequest means no per-try timeout.
+	if perTry != nil && perTry.AsDuration() > 0 {
+		policy.PerTryTimeout = perTry
+	}
 	return policy, nil
+}
+
+// ruleTimeouts translates a rule's timeouts stanza into Envoy's route timeout (GEP-1742)
+func ruleTimeouts(timeouts *gatewayv1.HTTPRouteTimeouts, retryPolicy *routev3.RetryPolicy) (*durationpb.Duration, error) {
+	if timeouts == nil {
+		return nil, nil
+	}
+	// timeouts.request -> Envoy's route timeout. 0s is kept as it is what
+	// disables Envoy's default 15s timeout.
+	request, err := envoyDuration("timeouts.request", timeouts.Request)
+	if err != nil {
+		return nil, err
+	}
+	if retryPolicy != nil {
+		return request, nil
+	}
+	backendRequest, err := envoyDuration("timeouts.backendRequest", timeouts.BackendRequest)
+	if err != nil {
+		return nil, err
+	}
+	// A 0s backendRequest means no bound at all.
+	if backendRequest == nil || backendRequest.AsDuration() == 0 {
+		return request, nil
+	}
+	// An unset request leaves Envoy's default and 0s disables it, so in both
+	// cases backendRequest is the only bound. Otherwise the tighter one wins.
+	if request == nil || request.AsDuration() == 0 || request.AsDuration() > backendRequest.AsDuration() {
+		return backendRequest, nil
+	}
+	return request, nil
 }
 
 // translateHTTPRouteToEnvoyRoutes translates a full HTTPRoute into Envoy routes
@@ -259,7 +236,17 @@ func translateHTTPRouteToEnvoyRoutes(
 			continue
 		}
 
-		routeTimeout, ruleRetryPolicy, err := ruleTimeouts(rule.Timeouts, rule.Retry)
+		var backendRequest *gatewayv1.Duration
+		if rule.Timeouts != nil {
+			backendRequest = rule.Timeouts.BackendRequest
+		}
+		ruleRetryPolicy, err := ruleRetry(rule.Retry, backendRequest)
+		if err != nil {
+			droppedRuleMessages = append(droppedRuleMessages,
+				fmt.Sprintf("rule[%d]: %s", ruleIndex, err.Error()))
+			continue
+		}
+		routeTimeout, err := ruleTimeouts(rule.Timeouts, ruleRetryPolicy)
 		if err != nil {
 			droppedRuleMessages = append(droppedRuleMessages,
 				fmt.Sprintf("rule[%d]: %s", ruleIndex, err.Error()))

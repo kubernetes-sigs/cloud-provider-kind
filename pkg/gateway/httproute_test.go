@@ -511,45 +511,24 @@ func TestTranslateHTTPRouteToEnvoyRoutes_timeoutsAndRetry(t *testing.T) {
 		wantRetry *routev3.RetryPolicy
 	}{
 		{
-			name: "no timeouts or retry stanza",
+			name: "no timeouts or retry stanza leaves Envoy's defaults",
 		},
 		{
-			name: "request sets the route timeout",
+			name: "zero request disables the route timeout and zero backendRequest adds no bound",
 			timeouts: &gatewayv1.HTTPRouteTimeouts{
-				Request: ptr.To(gatewayv1.Duration("10s")),
-			},
-			wantTimeoutSet: true,
-			wantTimeout:    10 * time.Second,
-		},
-		{
-			name: "zero request duration disables Envoy's default route timeout",
-			timeouts: &gatewayv1.HTTPRouteTimeouts{
-				Request: ptr.To(gatewayv1.Duration("0s")),
+				Request:        ptr.To(gatewayv1.Duration("0s")),
+				BackendRequest: ptr.To(gatewayv1.Duration("0s")),
 			},
 			wantTimeoutSet: true,
 			wantTimeout:    0,
 		},
 		{
-			name: "backendRequest without retries bounds the route timeout",
-			timeouts: &gatewayv1.HTTPRouteTimeouts{
-				BackendRequest: ptr.To(gatewayv1.Duration("250ms")),
-			},
-			wantTimeoutSet: true,
-			wantTimeout:    250 * time.Millisecond,
-		},
-		{
-			name: "backendRequest alone sets the route timeout even above Envoy's default",
+			name: "backendRequest alone bounds the route timeout, even above Envoy's default",
 			timeouts: &gatewayv1.HTTPRouteTimeouts{
 				BackendRequest: ptr.To(gatewayv1.Duration("30s")),
 			},
 			wantTimeoutSet: true,
 			wantTimeout:    30 * time.Second,
-		},
-		{
-			name: "zero backendRequest duration disables the per-try timeout",
-			timeouts: &gatewayv1.HTTPRouteTimeouts{
-				BackendRequest: ptr.To(gatewayv1.Duration("0s")),
-			},
 		},
 		{
 			name: "tighter backendRequest wins over request without retries",
@@ -570,16 +549,65 @@ func TestTranslateHTTPRouteToEnvoyRoutes_timeoutsAndRetry(t *testing.T) {
 			wantTimeout:    100 * time.Millisecond,
 		},
 		{
-			name: "zero request with backendRequest keeps backendRequest without retries",
+			name: "zero attempts disables retries and folds backendRequest like no retry stanza",
 			timeouts: &gatewayv1.HTTPRouteTimeouts{
 				Request:        ptr.To(gatewayv1.Duration("0s")),
 				BackendRequest: ptr.To(gatewayv1.Duration("250ms")),
+			},
+			retry: &gatewayv1.HTTPRouteRetry{
+				Codes:    []gatewayv1.HTTPRouteRetryStatusCode{503},
+				Attempts: ptr.To(0),
 			},
 			wantTimeoutSet: true,
 			wantTimeout:    250 * time.Millisecond,
 		},
 		{
-			name: "request and backendRequest together with retries",
+			name:  "retry stanza without timeouts retries connection errors",
+			retry: &gatewayv1.HTTPRouteRetry{Attempts: ptr.To(2)},
+			wantRetry: &routev3.RetryPolicy{
+				RetryOn:    "connect-failure,reset-before-request,refused-stream",
+				NumRetries: wrapperspb.UInt32(2),
+			},
+		},
+		{
+			name: "default attempts, zero backoff and zero backendRequest keep Envoy's defaults, request stays the route timeout",
+			timeouts: &gatewayv1.HTTPRouteTimeouts{
+				Request:        ptr.To(gatewayv1.Duration("10s")),
+				BackendRequest: ptr.To(gatewayv1.Duration("0s")),
+			},
+			retry:          &gatewayv1.HTTPRouteRetry{Backoff: ptr.To(gatewayv1.Duration("0s"))},
+			wantTimeoutSet: true,
+			wantTimeout:    10 * time.Second,
+			wantRetry: &routev3.RetryPolicy{
+				RetryOn:    "connect-failure,reset-before-request,refused-stream",
+				NumRetries: wrapperspb.UInt32(1),
+			},
+		},
+		{
+			name: "codes, attempts, backoff and backendRequest share one policy, zero request stays disabled",
+			timeouts: &gatewayv1.HTTPRouteTimeouts{
+				Request:        ptr.To(gatewayv1.Duration("0s")),
+				BackendRequest: ptr.To(gatewayv1.Duration("250ms")),
+			},
+			retry: &gatewayv1.HTTPRouteRetry{
+				Codes:    []gatewayv1.HTTPRouteRetryStatusCode{500, 503},
+				Attempts: ptr.To(3),
+				Backoff:  ptr.To(gatewayv1.Duration("100ms")),
+			},
+			wantTimeoutSet: true,
+			wantTimeout:    0,
+			wantRetry: &routev3.RetryPolicy{
+				RetryOn:              "connect-failure,reset-before-request,refused-stream,retriable-status-codes",
+				NumRetries:           wrapperspb.UInt32(3),
+				RetriableStatusCodes: []uint32{500, 503},
+				PerTryTimeout:        durationpb.New(250 * time.Millisecond),
+				RetryBackOff: &routev3.RetryPolicy_RetryBackOff{
+					BaseInterval: durationpb.New(100 * time.Millisecond),
+				},
+			},
+		},
+		{
+			name: "request stays the route timeout with retries and backendRequest is the per-try timeout",
 			timeouts: &gatewayv1.HTTPRouteTimeouts{
 				Request:        ptr.To(gatewayv1.Duration("10s")),
 				BackendRequest: ptr.To(gatewayv1.Duration("250ms")),
@@ -591,72 +619,6 @@ func TestTranslateHTTPRouteToEnvoyRoutes_timeoutsAndRetry(t *testing.T) {
 				RetryOn:       "connect-failure,reset-before-request,refused-stream",
 				NumRetries:    wrapperspb.UInt32(1),
 				PerTryTimeout: durationpb.New(250 * time.Millisecond),
-			},
-		},
-		{
-			name:  "empty retry stanza retries connection errors once",
-			retry: &gatewayv1.HTTPRouteRetry{},
-			wantRetry: &routev3.RetryPolicy{
-				RetryOn:    "connect-failure,reset-before-request,refused-stream",
-				NumRetries: wrapperspb.UInt32(1),
-			},
-		},
-		{
-			name: "codes, attempts and backoff",
-			retry: &gatewayv1.HTTPRouteRetry{
-				Codes:    []gatewayv1.HTTPRouteRetryStatusCode{500, 503},
-				Attempts: ptr.To(3),
-				Backoff:  ptr.To(gatewayv1.Duration("100ms")),
-			},
-			wantRetry: &routev3.RetryPolicy{
-				RetryOn:              "connect-failure,reset-before-request,refused-stream,retriable-status-codes",
-				NumRetries:           wrapperspb.UInt32(3),
-				RetriableStatusCodes: []uint32{500, 503},
-				RetryBackOff: &routev3.RetryPolicy_RetryBackOff{
-					BaseInterval: durationpb.New(100 * time.Millisecond),
-				},
-			},
-		},
-		{
-			name: "zero backoff keeps Envoy's default base interval",
-			retry: &gatewayv1.HTTPRouteRetry{
-				Backoff: ptr.To(gatewayv1.Duration("0s")),
-			},
-			wantRetry: &routev3.RetryPolicy{
-				RetryOn:    "connect-failure,reset-before-request,refused-stream",
-				NumRetries: wrapperspb.UInt32(1),
-			},
-		},
-		{
-			name: "zero attempts disables retries",
-			retry: &gatewayv1.HTTPRouteRetry{
-				Codes:    []gatewayv1.HTTPRouteRetryStatusCode{503},
-				Attempts: ptr.To(0),
-			},
-		},
-		{
-			name: "zero attempts folds backendRequest into the route timeout",
-			timeouts: &gatewayv1.HTTPRouteTimeouts{
-				BackendRequest: ptr.To(gatewayv1.Duration("250ms")),
-			},
-			retry:          &gatewayv1.HTTPRouteRetry{Attempts: ptr.To(0)},
-			wantTimeoutSet: true,
-			wantTimeout:    250 * time.Millisecond,
-		},
-		{
-			name: "backendRequest and retry share one policy",
-			timeouts: &gatewayv1.HTTPRouteTimeouts{
-				BackendRequest: ptr.To(gatewayv1.Duration("250ms")),
-			},
-			retry: &gatewayv1.HTTPRouteRetry{
-				Codes:    []gatewayv1.HTTPRouteRetryStatusCode{502},
-				Attempts: ptr.To(2),
-			},
-			wantRetry: &routev3.RetryPolicy{
-				RetryOn:              "connect-failure,reset-before-request,refused-stream,retriable-status-codes",
-				NumRetries:           wrapperspb.UInt32(2),
-				RetriableStatusCodes: []uint32{502},
-				PerTryTimeout:        durationpb.New(250 * time.Millisecond),
 			},
 		},
 	}
