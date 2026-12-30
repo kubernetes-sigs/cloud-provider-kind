@@ -69,7 +69,7 @@ EOF
 
     # No Envoy container was started
     run docker ps \
-      --filter label=io.x-k8s.cloud-provider-kind.gateway.name=ccm-kind/default/test-gw-params \
+      --filter label=io.x-k8s.cloud-provider-kind.gateway.name=${CLUSTER_NAME}/default/test-gw-params \
       --format='{{.ID}}'
     [ -z "$output" ]
 
@@ -118,7 +118,7 @@ EOF
 
     # No Envoy container was started
     run docker ps \
-      --filter label=io.x-k8s.cloud-provider-kind.gateway.name=ccm-kind/default/test-gw-tcp-only \
+      --filter label=io.x-k8s.cloud-provider-kind.gateway.name=${CLUSTER_NAME}/default/test-gw-tcp-only \
       --format='{{.ID}}'
     [ -z "$output" ]
 
@@ -189,7 +189,7 @@ EOF
 
     # Envoy container was started
     run docker ps \
-      --filter label=io.x-k8s.cloud-provider-kind.gateway.name=ccm-kind/default/test-gw-accepted \
+      --filter label=io.x-k8s.cloud-provider-kind.gateway.name=${CLUSTER_NAME}/default/test-gw-accepted \
       --format='{{.ID}}'
     [ -n "$output" ]
 
