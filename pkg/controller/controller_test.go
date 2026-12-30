@@ -123,34 +123,19 @@ func Test_ClusterFilter_Manages(t *testing.T) {
 		want   map[string]bool
 	}{
 		{
-			name:   "zero filter manages everything",
-			filter: ClusterFilter{},
+			name:   "empty filter manages everything",
+			filter: nil,
 			want:   map[string]bool{"kind": true, "ccm-kind": true},
 		},
 		{
-			name:   "only",
-			filter: ClusterFilter{Only: []string{"ccm-kind"}},
-			want:   map[string]bool{"kind": false, "ccm-kind": true},
-		},
-		{
-			name:   "ignore",
-			filter: ClusterFilter{Ignore: []string{"ccm-kind"}},
-			want:   map[string]bool{"kind": true, "ccm-kind": false},
-		},
-		{
-			name:   "ignore wins over only",
-			filter: ClusterFilter{Only: []string{"kind", "ccm-kind"}, Ignore: []string{"ccm-kind"}},
-			want:   map[string]bool{"kind": true, "ccm-kind": false, "other": false},
+			name:   "exact names",
+			filter: ClusterFilter{"kind", "ccm-kind"},
+			want:   map[string]bool{"kind": true, "ccm-kind": true, "other": false},
 		},
 		{
 			name:   "glob patterns",
-			filter: ClusterFilter{Ignore: []string{"ccm-kind*"}},
-			want:   map[string]bool{"kind": true, "ccm-kind": false, "ccm-kind-1234": false},
-		},
-		{
-			name:   "glob in only",
-			filter: ClusterFilter{Only: []string{"dev-?"}},
-			want:   map[string]bool{"dev-1": true, "dev-12": false, "kind": false},
+			filter: ClusterFilter{"ccm-kind*", "dev-?"},
+			want:   map[string]bool{"kind": false, "ccm-kind": true, "ccm-kind-1234": true, "dev-1": true, "dev-12": false},
 		},
 	}
 	for _, tt := range tests {
@@ -168,10 +153,7 @@ func Test_ClusterFilter_Manages(t *testing.T) {
 }
 
 func Test_ClusterFilter_Validate(t *testing.T) {
-	if err := (ClusterFilter{Only: []string{"kind["}}).Validate(); err == nil {
+	if err := (ClusterFilter{"kind", "kind["}).Validate(); err == nil {
 		t.Error("Validate() accepted a malformed pattern")
-	}
-	if err := (ClusterFilter{Ignore: []string{"kind["}}).Validate(); err == nil {
-		t.Error("Validate() accepted a malformed ignore pattern")
 	}
 }

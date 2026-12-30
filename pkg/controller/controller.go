@@ -48,19 +48,15 @@ type Controller struct {
 	clusters map[string]*ccm
 }
 
-// ClusterFilter selects which kind clusters a Controller manages. The zero
-// value manages every cluster on the host. Entries are path.Match patterns,
-// so "ccm-kind*" matches every cluster whose name starts with "ccm-kind".
-type ClusterFilter struct {
-	// Only lists the clusters to manage; empty means all clusters.
-	Only []string
-	// Ignore lists clusters never to manage, even when matched by Only.
-	Ignore []string
-}
+// ClusterFilter selects which kind clusters a Controller manages: those whose
+// name matches one of its path.Match patterns, so "ccm-kind*" matches every
+// cluster whose name starts with "ccm-kind". An empty filter manages every
+// cluster on the host.
+type ClusterFilter []string
 
 // Validate returns an error if any of the patterns is malformed.
 func (f ClusterFilter) Validate() error {
-	for _, pattern := range slices.Concat(f.Only, f.Ignore) {
+	for _, pattern := range f {
 		if _, err := path.Match(pattern, ""); err != nil {
 			return fmt.Errorf("invalid cluster name pattern %q: %w", pattern, err)
 		}
@@ -70,14 +66,10 @@ func (f ClusterFilter) Validate() error {
 
 // Manages reports whether the cluster with the given name passes the filter.
 func (f ClusterFilter) Manages(name string) bool {
-	matches := func(pattern string) bool {
+	return len(f) == 0 || slices.ContainsFunc(f, func(pattern string) bool {
 		ok, _ := path.Match(pattern, name)
 		return ok
-	}
-	if slices.ContainsFunc(f.Ignore, matches) {
-		return false
-	}
-	return len(f.Only) == 0 || slices.ContainsFunc(f.Only, matches)
+	})
 }
 
 type ccm struct {

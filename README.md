@@ -145,10 +145,13 @@ I0416 19:58:18.500460 2526219 shared_informer.go:280] Caches are synced for serv
 ```
 
 If you run more than one `cloud-provider-kind`, for example when developing it, use
-`--clusters` and `--ignore-clusters` flags restrict which clusters each instance will manage. For example, to avoid your released `cloud-provider-kind` interfering with e2e tests, you can run it with this glob pattern:
+the `--clusters` flag to restrict which clusters each instance will manage. It takes
+a comma-separated list of cluster names or glob patterns. For example, to avoid your
+released `cloud-provider-kind` interfering with e2e tests, run it against your own
+clusters only:
 
 ```sh
-bin/cloud-provider-kind --ignore-clusters 'ccm-kind*'
+bin/cloud-provider-kind --clusters 'kind,dev-*'
 ```
 
 ### Configuring Proxy Image Registry

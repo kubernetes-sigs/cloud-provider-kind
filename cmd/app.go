@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -34,7 +33,6 @@ var (
 	enableDefaultIngress bool
 	lbConfigDir          string
 	clusterNames         []string
-	ignoredClusterNames  []string
 	version              string
 )
 
@@ -67,7 +65,6 @@ func NewCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&enableDefaultIngress, "enable-default-ingress", true, "enable default ingress for the cloud provider kind ingress")
 	cmd.Flags().StringVar(&lbConfigDir, "loadbalancer-config-dir", "", "directory with Envoy templates (lds.yaml.tmpl, cds.yaml.tmpl) that override the built-in ones used to configure the LoadBalancer proxies, see 'dump-loadbalancer-templates'")
 	cmd.Flags().StringSliceVar(&clusterNames, "clusters", nil, "comma-separated names or glob patterns of the kind clusters to manage, by default all clusters are managed")
-	cmd.Flags().StringSliceVar(&ignoredClusterNames, "ignore-clusters", nil, "comma-separated names or glob patterns of kind clusters to leave alone, for example because another cloud-provider-kind manages them")
 
 	cmd.AddCommand(newListImagesCommand())
 	cmd.AddCommand(newVersionCommand())
@@ -177,14 +174,9 @@ func runE(cmd *cobra.Command, args []string) error {
 	}
 	config.DefaultConfig.GatewayReleaseChannel = channel
 
-	clusterFilter := controller.ClusterFilter{Only: clusterNames, Ignore: ignoredClusterNames}
+	clusterFilter := controller.ClusterFilter(clusterNames)
 	if err := clusterFilter.Validate(); err != nil {
 		return err
-	}
-	for _, name := range clusterNames {
-		if slices.Contains(ignoredClusterNames, name) {
-			return fmt.Errorf("cluster %q is given to both --clusters and --ignore-clusters", name)
-		}
 	}
 
 	// initialize log directory
