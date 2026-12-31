@@ -12,8 +12,10 @@ import (
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	matcherv3 "github.com/envoyproxy/go-control-plane/envoy/type/matcher/v3"
 	"google.golang.org/protobuf/types/known/anypb"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	corev1listers "k8s.io/client-go/listers/core/v1"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
@@ -115,6 +117,106 @@ type routeTranslationResult struct {
 	partiallyInvalid *metav1.Condition
 }
 
+// envoyDuration converts a Gateway API duration into an Envoy duration.
+func envoyDuration(field string, value *gatewayv1.Duration) (*durationpb.Duration, error) {
+	if value == nil {
+		return nil, nil
+	}
+	d, err := time.ParseDuration(string(*value))
+	if err != nil || d < 0 {
+		return nil, fmt.Errorf("invalid %s %q", field, *value)
+	}
+	return durationpb.New(d), nil
+}
+
+// Sub L7 events that should be retried, see GEP 1731. Note that reset
+// is absent as that includes situations when the state of the request
+// is not known and retrying would be unsafe for non-idempotent requests.
+var retryOnConnectionError = []string{"connect-failure", "reset-before-request", "refused-stream"}
+
+// ruleRetry builds the Envoy retry policy of a rule (GEP-1731), or nil when
+// the rule has no retry stanza or disables retries.
+func ruleRetry(retry *gatewayv1.HTTPRouteRetry, backendRequest *gatewayv1.Duration) (*routev3.RetryPolicy, error) {
+	if retry == nil {
+		return nil, nil
+	}
+	attempts := ptr.Deref(retry.Attempts, 1)
+	if attempts < 0 {
+		return nil, fmt.Errorf("invalid retry.attempts %d", attempts)
+	}
+	// An explicit zero disables retries.
+	if attempts == 0 {
+		return nil, nil
+	}
+
+	conditions := slices.Clone(retryOnConnectionError)
+	var codes []uint32
+	for _, code := range retry.Codes {
+		if code < 400 || code > 599 {
+			return nil, fmt.Errorf("invalid retry.codes value %d", code)
+		}
+		codes = append(codes, uint32(code))
+	}
+	if len(codes) > 0 {
+		conditions = append(conditions, "retriable-status-codes")
+	}
+
+	backoff, err := envoyDuration("retry.backoff", retry.Backoff)
+	if err != nil {
+		return nil, err
+	}
+	perTry, err := envoyDuration("timeouts.backendRequest", backendRequest)
+	if err != nil {
+		return nil, err
+	}
+
+	policy := &routev3.RetryPolicy{
+		RetryOn:              strings.Join(conditions, ","),
+		NumRetries:           wrapperspb.UInt32(uint32(attempts)),
+		RetriableStatusCodes: codes,
+	}
+	// Envoy rejects a zero base interval. Leaving RetryBackOff unset keeps
+	// Envoy's default base interval of 25ms.
+	if backoff != nil && backoff.AsDuration() > 0 {
+		policy.RetryBackOff = &routev3.RetryPolicy_RetryBackOff{BaseInterval: backoff}
+	}
+	// A 0s backendRequest means no per-try timeout.
+	if perTry != nil && perTry.AsDuration() > 0 {
+		policy.PerTryTimeout = perTry
+	}
+	return policy, nil
+}
+
+// ruleTimeouts translates a rule's timeouts stanza into Envoy's route timeout (GEP-1742)
+func ruleTimeouts(timeouts *gatewayv1.HTTPRouteTimeouts, retryPolicy *routev3.RetryPolicy) (*durationpb.Duration, error) {
+	if timeouts == nil {
+		return nil, nil
+	}
+	// timeouts.request -> Envoy's route timeout. 0s is kept as it is what
+	// disables Envoy's default 15s timeout.
+	request, err := envoyDuration("timeouts.request", timeouts.Request)
+	if err != nil {
+		return nil, err
+	}
+	if retryPolicy != nil {
+		return request, nil
+	}
+	backendRequest, err := envoyDuration("timeouts.backendRequest", timeouts.BackendRequest)
+	if err != nil {
+		return nil, err
+	}
+	// A 0s backendRequest means no bound at all.
+	if backendRequest == nil || backendRequest.AsDuration() == 0 {
+		return request, nil
+	}
+	// An unset request leaves Envoy's default and 0s disables it, so in both
+	// cases backendRequest is the only bound. Otherwise the tighter one wins.
+	if request == nil || request.AsDuration() == 0 || request.AsDuration() > backendRequest.AsDuration() {
+		return backendRequest, nil
+	}
+	return request, nil
+}
+
 // translateHTTPRouteToEnvoyRoutes translates a full HTTPRoute into Envoy routes
 // and the extra resources those routes depend on.
 func translateHTTPRouteToEnvoyRoutes(
@@ -131,6 +233,23 @@ func translateHTTPRouteToEnvoyRoutes(
 		if unsupportedType, found := findUnsupportedFilter(rule.Filters); found {
 			droppedRuleMessages = append(droppedRuleMessages,
 				fmt.Sprintf("rule[%d] has unsupported filter type %q", ruleIndex, unsupportedType))
+			continue
+		}
+
+		var backendRequest *gatewayv1.Duration
+		if rule.Timeouts != nil {
+			backendRequest = rule.Timeouts.BackendRequest
+		}
+		ruleRetryPolicy, err := ruleRetry(rule.Retry, backendRequest)
+		if err != nil {
+			droppedRuleMessages = append(droppedRuleMessages,
+				fmt.Sprintf("rule[%d]: %s", ruleIndex, err.Error()))
+			continue
+		}
+		routeTimeout, err := ruleTimeouts(rule.Timeouts, ruleRetryPolicy)
+		if err != nil {
+			droppedRuleMessages = append(droppedRuleMessages,
+				fmt.Sprintf("rule[%d]: %s", ruleIndex, err.Error()))
 			continue
 		}
 
@@ -282,6 +401,8 @@ func translateHTTPRouteToEnvoyRoutes(
 					envoyRoute.Action = directResponse(500)
 				default:
 					result.backendRefs = append(result.backendRefs, validBackends...)
+					routeAction.Timeout = routeTimeout
+					routeAction.RetryPolicy = ruleRetryPolicy
 					envoyRoute.Action = &routev3.Route_Route{
 						Route: routeAction,
 					}
