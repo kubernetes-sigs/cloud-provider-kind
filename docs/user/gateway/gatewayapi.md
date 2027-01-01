@@ -19,6 +19,29 @@ channel, reject `ExternalAuth` filters that list control headers in
 clusters they are skipped with a warning and only the CRDs are installed.
 Objects that already exist in the cluster are left untouched.
 
+### HTTPS listeners
+
+A listener with `protocol: HTTPS` terminates TLS with the certificates named in
+`tls.certificateRefs`, which must be `kubernetes.io/tls` Secrets. A reference
+to a Secret in another namespace requires a `ReferenceGrant`. Listeners on the
+same port are told apart by SNI, so each needs a distinct `hostname`.
+
+The listener advertises `h2` and `http/1.1` through ALPN, so clients can
+negotiate HTTP/2 over TLS.
+
+```yaml
+  listeners:
+  - name: https
+    protocol: HTTPS
+    port: 443
+    hostname: app.example.test
+    tls:
+      certificateRefs:
+      - name: app-example-test-cert
+```
+
+See `examples/gateway_https_listener.yaml` for a complete example.
+
 ### HTTP external authorization (GEP-1494)
 
 The experimental channel adds the `ExternalAuth` HTTPRoute filter described in
