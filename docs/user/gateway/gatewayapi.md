@@ -42,6 +42,54 @@ negotiate HTTP/2 over TLS.
 
 See `examples/gateway_https_listener.yaml` for a complete example.
 
+### Backend protocols (GEP-1911)
+
+The `appProtocol` of the Service port a route points at selects the protocol
+spoken to the backend:
+
+- `kubernetes.io/h2c`: HTTP/2 over cleartext, as gRPC servers expect.
+- `kubernetes.io/ws`: WebSocket, which every route allows anyway.
+- `kubernetes.io/wss`: not supported, since TLS to backends is not implemented.
+  The route reports `ResolvedRefs=False` with reason `UnsupportedProtocol`.
+
+Any other value is ignored and the backend is assumed to speak HTTP/1.1.
+
+The protocol is declared on the Service port, not on the route. A gRPC
+server, for example, is reached over HTTP/2 like this:
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: grpc-app
+spec:
+  selector:
+    app: grpc-app
+  ports:
+  - name: grpc
+    port: 9090
+    targetPort: 9090
+    appProtocol: kubernetes.io/h2c
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: grpc-app
+spec:
+  parentRefs:
+  - name: my-gateway
+  rules:
+  - backendRefs:
+    - name: grpc-app
+      port: 9090
+```
+
+Every route pointing at port 9090 of this Service speaks HTTP/2 to the pods,
+whatever protocol the client used towards the Gateway.
+
+Clients can speak HTTP/2 to a plain `HTTP` listener with prior knowledge, the
+`Upgrade: h2c` handshake of RFC 7540 is not supported.
+
 ### HTTP external authorization (GEP-1494)
 
 The experimental channel adds the `ExternalAuth` HTTPRoute filter described in

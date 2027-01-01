@@ -27,7 +27,6 @@ import (
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extauthzv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_authz/v3"
 	hcm "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
-	upstreamsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/upstreams/http/v3"
 	matcherv3 "github.com/envoyproxy/go-control-plane/envoy/type/matcher/v3"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
@@ -389,20 +388,9 @@ func externalAuthCluster(serviceLister corev1listers.ServiceLister, routeNamespa
 
 	// Envoy's ext_authz gRPC client requires an HTTP/2 upstream.
 	if extAuth.ExternalAuthProtocol == gatewayv1.HTTPRouteExternalAuthGRPCProtocol {
-		protocolOptions, err := anypb.New(&upstreamsv3.HttpProtocolOptions{
-			UpstreamProtocolOptions: &upstreamsv3.HttpProtocolOptions_ExplicitHttpConfig_{
-				ExplicitHttpConfig: &upstreamsv3.HttpProtocolOptions_ExplicitHttpConfig{
-					ProtocolConfig: &upstreamsv3.HttpProtocolOptions_ExplicitHttpConfig_Http2ProtocolOptions{
-						Http2ProtocolOptions: &corev3.Http2ProtocolOptions{},
-					},
-				},
-			},
-		})
+		cluster.TypedExtensionProtocolOptions, err = http2UpstreamOptions()
 		if err != nil {
 			return nil, err
-		}
-		cluster.TypedExtensionProtocolOptions = map[string]*anypb.Any{
-			"envoy.extensions.upstreams.http.v3.HttpProtocolOptions": protocolOptions,
 		}
 	}
 
