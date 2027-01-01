@@ -2,8 +2,8 @@
 #
 # Create the Secret from a self-signed certificate first, for example:
 #
-#   openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
-#     -subj "/CN=https-listener.test" -keyout tls.key -out tls.crt
+#   openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj "/CN=https-listener.test" \
+#     -addext "subjectAltName=DNS:https-listener.test" -keyout tls.key -out tls.crt
 #   kubectl create secret tls https-listener-cert --cert=tls.crt --key=tls.key
 #
 # Then, with the Gateway's address in $GW:
