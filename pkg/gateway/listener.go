@@ -353,6 +353,9 @@ func (c *Controller) translateListenerToFilterChain(gateway *gatewayv1.Gateway, 
 	return filterChain, nil
 }
 
+// Without ALPN, Envoy only speaks HTTP/1.1 on a TLS listener.
+var defaultALPNProtocols = []string{"h2", "http/1.1"}
+
 func (c *Controller) buildDownstreamTLSContext(ctx context.Context, gateway *gatewayv1.Gateway, lis gatewayv1.Listener) (*anypb.Any, error) {
 	if lis.TLS == nil {
 		return nil, nil
@@ -364,6 +367,7 @@ func (c *Controller) buildDownstreamTLSContext(ctx context.Context, gateway *gat
 	tlsContext := &tlsv3.DownstreamTlsContext{
 		CommonTlsContext: &tlsv3.CommonTlsContext{
 			TlsCertificates: []*tlsv3.TlsCertificate{},
+			AlpnProtocols:   defaultALPNProtocols,
 		},
 	}
 

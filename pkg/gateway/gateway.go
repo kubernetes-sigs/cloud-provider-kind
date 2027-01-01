@@ -735,23 +735,26 @@ func translateBackendRefToCluster(serviceLister corev1listers.ServiceLister, def
 		},
 	}
 
+	// Only a backend declaring HTTP/2 over cleartext (GEP-1911) gets an HTTP/2
+	// upstream.
+	if backendSpeaksHTTP2(service, int32(*backendRef.Port)) {
+		cluster.TypedExtensionProtocolOptions, err = http2UpstreamOptions()
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	if service.Spec.ClusterIP == corev1.ClusterIPNone {
 		// Use STRICT_DNS discovery and the service's FQDN.
 		cluster.ClusterDiscoveryType = &clusterv3.Cluster_Type{Type: clusterv3.Cluster_STRICT_DNS}
 		// Construct the FQDN for the service.
 		fqdn := fmt.Sprintf("%s.%s.svc.cluster.local", service.Name, service.Namespace)
 		// Get the port of the endpoints.
-		targetPort := 0
-		for _, port := range service.Spec.Ports {
-			if port.Port == int32(*backendRef.Port) {
-				targetPort = int(port.TargetPort.IntVal)
-				break
-			}
-		}
-		if targetPort == 0 {
+		port := servicePort(service, int32(*backendRef.Port))
+		if port == nil || port.TargetPort.IntVal == 0 {
 			return nil, fmt.Errorf("could not find port %d in service %s/%s", *backendRef.Port, service.Namespace, service.Name)
 		}
-		cluster.LoadAssignment = createClusterLoadAssignment(clusterName, fqdn, uint32(targetPort))
+		cluster.LoadAssignment = createClusterLoadAssignment(clusterName, fqdn, uint32(port.TargetPort.IntVal))
 	} else {
 		// Use STATIC discovery with the service's ClusterIP.
 		cluster.ClusterDiscoveryType = &clusterv3.Cluster_Type{Type: clusterv3.Cluster_STATIC}

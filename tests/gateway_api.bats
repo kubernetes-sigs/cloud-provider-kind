@@ -450,3 +450,51 @@ EOF
     kubectl delete --ignore-not-found -f "$BATS_TEST_DIRNAME"/../examples/gateway_httproute_simple.yaml
     wait_no_pods app=MyApp
 }
+
+@test "HTTPS listener negotiates HTTP/2 via ALPN" {
+    wait_no_pods app=HTTPSListenerApp
+    # A self-signed certificate for the listener's hostname, which curl below
+    # trusts as its CA. curl checks the subject alternative name, not the CN.
+    CERT="$BATS_TEST_TMPDIR"/tls.crt
+    openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=https-listener.test" \
+        -addext "subjectAltName=DNS:https-listener.test" \
+        -keyout "$BATS_TEST_TMPDIR"/tls.key -out "$CERT" 2>/dev/null
+    kubectl create secret tls https-listener-cert --cert="$CERT" --key="$BATS_TEST_TMPDIR"/tls.key
+    kubectl apply -f "$BATS_TEST_DIRNAME"/../examples/gateway_https_listener.yaml
+    kubectl wait --for=condition=ready pods -l app=HTTPSListenerApp --timeout=60s
+
+    for i in {1..10}
+    do
+        IP=$(kubectl get gateway https-listener-gateway --output jsonpath='{.status.addresses[0].value}' 2>/dev/null)
+        [[ ! -z "$IP" ]] && break || sleep 1
+    done
+    if [[ -z "$IP" ]]; then
+      echo "Failed to get Gateway IP address"
+      return 1
+    fi
+    echo "Gateway IP: $IP"
+
+    # curl reports the negotiated protocol version; "2" only happens when the
+    # listener offered h2 through ALPN, which the conformance suite never checks.
+    for i in {1..10}
+    do
+        RESULT=$(curl -s -o /dev/null -w '%{http_version} %{http_code}' --http2 --connect-timeout 5 \
+            --cacert "$CERT" --resolve "https-listener.test:443:$IP" \
+            https://https-listener.test/hostname || true)
+        [[ "$RESULT" == "2 200" ]] && break || sleep 1
+    done
+    echo "HTTP/2 request: $RESULT"
+    [ "$RESULT" = "2 200" ]
+
+    # HTTP/1.1 clients are still served.
+    run curl -s -o /dev/null -w '%{http_version} %{http_code}' --http1.1 --connect-timeout 5 \
+        --cacert "$CERT" --resolve "https-listener.test:443:$IP" \
+        https://https-listener.test/hostname
+    echo "HTTP/1.1 request: $output"
+    [ "$status" -eq 0 ]
+    [ "$output" = "1.1 200" ]
+
+    kubectl delete --ignore-not-found -f "$BATS_TEST_DIRNAME"/../examples/gateway_https_listener.yaml
+    kubectl delete --ignore-not-found secret https-listener-cert
+    wait_no_pods app=HTTPSListenerApp
+}
