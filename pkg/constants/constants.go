@@ -7,7 +7,7 @@ const (
 	// DefaultProxyImageRegistry is the default registry for the Envoy proxy image
 	DefaultProxyImageRegistry = "docker.io"
 	// DefaultProxyImageName is the default Envoy proxy image
-	DefaultProxyImageName = "envoyproxy/envoy:v1.33.2"
+	DefaultProxyImageName = "envoyproxy/envoy:v1.40.2"
 	// KIND constants
 	FixedNetworkName = "kind"
 	// KindClusterLabelKey holds the cluster name as value.
